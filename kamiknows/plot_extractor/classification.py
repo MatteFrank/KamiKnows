@@ -857,7 +857,15 @@ visible_labels (at most 15 short strings), limitations (at most 5 short strings)
 """
 
 
-def describe_visual_asset(sheet: Path, model: str, base_url: str) -> dict[str, Any]:
+def describe_visual_asset(
+    sheet: Path,
+    model: str,
+    base_url: str,
+    *,
+    think: bool | None = None,
+    num_predict: int = 512,
+    timeout_seconds: int = 180,
+) -> dict[str, Any]:
     """Create unreviewed visual evidence without turning it into published data."""
     schema = {
         "type": "object",
@@ -875,9 +883,11 @@ def describe_visual_asset(sheet: Path, model: str, base_url: str) -> dict[str, A
         "images": [base64.b64encode(sheet.read_bytes()).decode()],
         "format": schema,
         "stream": False,
-        "options": {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_predict": 512},
+        "options": {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_predict": num_predict},
     }
-    response = requests.post(base_url.rstrip("/") + "/api/generate", json=payload, timeout=180)
+    if think is not None:
+        payload["think"] = think
+    response = requests.post(base_url.rstrip("/") + "/api/generate", json=payload, timeout=timeout_seconds)
     response.raise_for_status()
     data = response.json()
     raw = data.get("response", "")
@@ -902,6 +912,7 @@ def describe_visual_asset(sheet: Path, model: str, base_url: str) -> dict[str, A
     return {
         "content": value,
         "raw_response": raw,
+        "thinking": data.get("thinking") or None,
         "generation": {k: data.get(k) for k in ["done_reason", "eval_count", "total_duration"]},
         "source_kind": "model_visual_description",
         "review_status": "pending",
@@ -1259,10 +1270,20 @@ def run_visual_classification(
     prepared_images_dir: Path | None = None,
     asset_ids: list[str] | None = None,
     describe_skipped: bool = False,
+    think: bool | None = None,
+    num_predict: int = 768,
+    timeout_seconds: int = 180,
 ) -> dict[str, Any]:
-    """Run a selected pilot; backend failures stay separate from unknown predictions."""
+    """Run a selected pilot; backend failures stay separate from unknown predictions.
+
+    ``think`` is sent to Ollama only when set (None keeps the model default).
+    Reasoning tokens count against ``num_predict``, so a thinking run needs a
+    larger budget; descriptions then get the same budget instead of 512.
+    """
     vision_prompt = "vision_review"
     prompt = ASSET_PROMPT
+    options = {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_predict": num_predict}
+    description_num_predict = num_predict if think else 512
     inventory_dir, parsed_dir = Path(inventory_dir).resolve(), Path(parsed_dir).resolve()
     from .pipeline import _inventory_records
 
@@ -1418,18 +1439,27 @@ def run_visual_classification(
                             "images": [base64.b64encode(sheet.read_bytes()).decode()],
                             "format": asset_prediction_schema(),
                             "stream": False,
-                            "options": {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_predict": 768},
+                            "options": options,
                         }
+                        if think is not None:
+                            payload["think"] = think
                         request_count += 1
                         response = requests.post(
-                            base_url.rstrip("/") + "/api/generate", json=payload, timeout=180
+                            base_url.rstrip("/") + "/api/generate", json=payload, timeout=timeout_seconds
                         )
                         response.raise_for_status()
                         data = response.json()
                         item["raw_response"] = data.get("response", "")
+                        item["thinking"] = data.get("thinking") or None
                         item["generation"] = {
                             k: data.get(k)
-                            for k in ["done_reason", "eval_count", "prompt_eval_count", "total_duration"]
+                            for k in [
+                                "done_reason",
+                                "eval_count",
+                                "prompt_eval_count",
+                                "eval_duration",
+                                "total_duration",
+                            ]
                         }
                         if data.get("done_reason") == "length":
                             raise ValueError("truncated model output")
@@ -1451,7 +1481,12 @@ def run_visual_classification(
                             try:
                                 description_requests += 1
                                 prediction["visual_description"] = describe_visual_asset(
-                                    sheet, model, base_url
+                                    sheet,
+                                    model,
+                                    base_url,
+                                    think=think,
+                                    num_predict=description_num_predict,
+                                    timeout_seconds=timeout_seconds,
                                 )
                             except (ValueError, OSError, requests.RequestException) as exc:
                                 item["description_error"] = str(exc)
@@ -1611,7 +1646,10 @@ def run_visual_classification(
             "description_prompt_version": "visual_description" if describe_skipped else None,
             "renderer": "pymupdf",
             "render_max_asset_pixels": [1100, 900],
-            "options": {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_predict": 768},
+            "options": options,
+            "think": think,
+            "description_num_predict": description_num_predict if describe_skipped else None,
+            "timeout_seconds": timeout_seconds,
         },
         inputs=inputs,
         summary=summary,
@@ -1633,6 +1671,9 @@ def run_classification(
     prepare_only: bool = False,
     asset_ids: list[str] | None = None,
     describe_skipped: bool = False,
+    think: bool | None = None,
+    num_predict: int = 768,
+    timeout_seconds: int = 180,
 ) -> dict[str, Any]:
     """Choose text or vision while preserving the same classified-record contract."""
     if classifier == "text":
@@ -1674,4 +1715,7 @@ def run_classification(
         prepared_images_dir=prepared_images_dir,
         asset_ids=asset_ids,
         describe_skipped=describe_skipped,
+        think=think,
+        num_predict=num_predict,
+        timeout_seconds=timeout_seconds,
     )

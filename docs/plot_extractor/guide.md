@@ -59,9 +59,21 @@ Decides what each asset is, so that calibration knows what to look for.
   `visual_comparison`), representation (`histogram_1d`, `histogram_2d`,
   `line_plot`, `scatter_plot`, `bar_chart`), single or multi-panel, and whether
   each axis shows numbers and units. It needs a GPU, hence the SLURM runner.
+  Representation `mixed` with role `plot` means several quantitative encodings
+  on the same axes (for example step histograms with point markers): it is
+  calibrated like any plot whose axes the PDF establishes, and its digitized
+  record carries the flag `multiple_representations_some_series_may_be_missing`,
+  since series of a kind the backends do not read (point markers) are not
+  extracted. Role `mixed` (a plot together with non-numeric parts) still goes to
+  classification review.
 - `--classifier text` uses caption and LaTeX keywords only (CPU, no model).
 - `--describe-skipped` also asks for a short description of non-numerical
   assets (diagrams); descriptions are stored but not ingested as evidence.
+- `--think on|off` asks a reasoning vision model (e.g. Gemma 4) to think, or
+  not, before answering; omitted, the model default applies. The reasoning is
+  stored in `thinking` next to each raw answer and counts against
+  `--num-predict` (default 768), which a thinking run must raise; descriptions
+  then get the same budget. `--timeout-seconds` (default 180) is per request.
 
 The prompt is saved in the run (`prompt.txt`) and every raw answer in
 `asset_predictions.jsonl`. Model predictions are hints for routing: they never
@@ -89,7 +101,11 @@ coordinates to physical values. It is fully automatic; `--figure-ids` and
 3. **Scale fit.** Tick positions and values are fitted with a linear and a
    log10 model; a fit is accepted only with at least three consistent labels
    (two labels plus minor-tick evidence for log axes). Multipliers such as
-   `×10³` and units in brackets are recorded separately.
+   `×10³` and units in brackets are recorded separately, and so is the axis
+   title: the PDF text beside the axis that is neither a tick label nor a
+   multiplier (e.g. `Jet p T [GeV]`). The title follows the data into each
+   series (`axis_titles`) and the plot chunk ("X titled ... in GeV"); a title
+   drawn as outlines has no PDF text and stays empty.
 4. **Colour bar.** 2D maps also need a calibrated colour bar (the Z axis).
 5. **OCR fallback.** When the PDF has no usable text (raster images, labels
    drawn as outlines), RapidOCR reads the labels; OCR proposals need the same
@@ -100,6 +116,11 @@ Outputs: `calibration_proposals.json` (the mappings digitization consumes),
 `review.html`, with the detected labels and fits drawn on each asset. Assets
 without a reliable mapping are not guessed: they get statuses such as
 `needs_review_axes`, `needs_review_ocr` or `needs_review_classification`.
+When the model sees no plot (role `diagram`, `image`, `legend` or
+`visual_comparison`, or class `diagram`/`image` with no `plot` or `mixed`
+role) and the PDF independently has no axis frame with ticks, the two agree
+and the asset is `skipped_class` without review; a disagreement still goes to
+review.
 `calibration-review` re-renders the HTML of an existing run.
 
 ## 4. Digitize
@@ -252,8 +273,8 @@ Panel positions are added only when the LaTeX source establishes the rows, and
 are left out of `retrieval_text` so that position words do not steer ranking.
 The chunker refuses a run whose data or source hashes no longer match, or
 that records the same image twice. On the fastcalo corpus the digitization of
-all 224 images gives 224 plot chunks (141 with data, 83 not digitized; median
-214 words), next to 110 text chunks.
+all 224 images (Gemma 4 31B classification, axis titles) gives 224 plot
+chunks (164 with data, 60 not digitized), next to 110 text chunks.
 
 Why this layout: earlier layouts put the values in the chunks (a summary plus
 blocks of 24 rows per series, 451 plot chunks). Retrieval worked, but 4B and
@@ -301,17 +322,21 @@ evaluated fewer tokens than a quarter of those characters is flagged
   what each one means.
 - Broken axes, overlapping pixel traces, 3D plots and ambiguous layouts stop
   calibration or extraction with a reason rather than producing numbers.
-- Figures cropped or rotated by `\includegraphics` (`trim`, `clip`, `angle`)
-  need the visible region to be stated explicitly; they are reported, not
-  digitized (32 files of the fastcalo corpus).
+- Figures cropped or rotated by `\includegraphics` (a non-zero `trim`, a
+  `viewport` or a non-zero `angle`) need the visible region to be stated
+  explicitly; they are reported, not digitized. A zero trim such as
+  `trim={0cm 0 0cm 0cm}` shows the whole source and is not a crop.
 - Histograms narrower than a quarter of the frame are not selected
   automatically (see "Which vector paths are data").
 
-On the fastcalo corpus one automatic run digitizes 141 of the 224 images (488
-series: 55 2D maps, 259 step histograms, 174 curves). The other 83 report why:
-34 without a reliable axis calibration, 32 cropped by LaTeX, 8 whose
-classification conflicts with the PDF, 6 generic graphics, 3 with pixel
-geometry that cannot be read unambiguously.
+On the fastcalo corpus one automatic run with the Gemma 4 31B classification
+and the axis titles digitizes 164 of the 224 images (562 series: 57 2D maps,
+331 step histograms, 174 curves). The other 60 report why: 19 are not plots
+(diagrams and legends, confirmed by the PDF), 18 are cropped or rotated by
+LaTeX, 17 have tick labels that are not PDF text (outlines or bitmaps, OCR
+unverified), 2 have ambiguous axes, 4 others (an ambiguous colour bar,
+incomplete paths). The same code with the Gemma 3 4B classification digitizes
+161; no value shared with earlier runs changed.
 - Agreement between source and reconstruction is a visual check, not a
   scientific validation against original data.
 

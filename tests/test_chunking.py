@@ -144,6 +144,13 @@ def _digitization_run(tmp_path, name, records):
     return run
 
 
+def test_plot_chunk_axes_carry_printed_titles(tmp_path):
+    titled = {**_curve("s", [0.1, 0.1, 0.9], 0.25), "axis_titles": {"x": "Jet p T [GeV]", "y": None}}
+    run = _digitization_run(tmp_path, "d", [_plot_record(ASSET_A, series=[titled])])
+    chunks, _ = chunking.plot_chunks(run, [PAPER])
+    assert 'Axes: X titled "Jet p T [GeV]" in GeV (linear), Y in A.U. (log10).' in chunks[0]["text"]
+
+
 def test_plot_chunks_describe_each_image_and_link_its_data(tmp_path):
     run = _digitization_run(tmp_path, "d", [
         _plot_record(ASSET_A, series=[_curve("s", [0.1, 0.1, 0.9], 0.25), _curve("second", [0.9, 0.1, 0.1], 1.0)]),

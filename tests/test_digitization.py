@@ -803,3 +803,24 @@ def test_native_unsupported_geometry_can_fall_back_without_changing_original_con
     series, metadata = Backend("pymupdf").digitize(tmp_path / "plot.pdf", cal, tmp_path)
     assert metadata["backend_used"] == "raster" and metadata["backend_requested"] == "pymupdf"
     assert cfg == before
+
+
+@pytest.mark.parametrize(
+    "layout, changes",
+    [
+        ({}, False),
+        ({"trim": "{0cm 0 0cm 0cm}", "clip": True}, False),
+        ({"trim": "0 0 0 0"}, False),
+        ({"trim": "{0cm 0 1.6cm 0cm}", "clip": True}, True),
+        ({"trim": "50 0 75 50"}, True),
+        ({"trim": "{a b c d}"}, True),
+        ({"viewport": "0 0 100 100"}, True),
+        ({"angle": "0"}, False),
+        ({"angle": "90"}, True),
+        ({"origin": "c"}, False),
+    ],
+)
+def test_only_includegraphics_options_that_change_the_display_block_full_extraction(layout, changes):
+    from kamiknows.plot_extractor.pipeline import _changes_display
+
+    assert _changes_display(layout) is changes

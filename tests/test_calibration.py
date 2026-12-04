@@ -10,7 +10,7 @@ from kamiknows.plot_extractor.validation import run_calibration_review
 from kamiknows.plot_extractor.digitization import Calibration, vector_series, read_pdf
 
 
-def make_pdf(path, log=False, units=True, second=False, tick_count=3, data=None):
+def make_pdf(path, log=False, units=True, second=False, tick_count=3, data=None, titles=False):
     pdf = pytest.importorskip("pymupdf")
     with pdf.open() as doc:
         page = doc.new_page(width=320, height=240)
@@ -26,7 +26,15 @@ def make_pdf(path, log=False, units=True, second=False, tick_count=3, data=None)
             page.draw_line((60, position), (56, position), color=(0, 0, 0))
             width = pdf.get_text_length(value, fontsize=10)
             page.insert_text((53 - width, position + 3), value, fontsize=10)
-        if units:
+        if titles == "close":  # right under the tick labels, glyph boxes overlapping, with a subscript
+            page.insert_text((150, 204), "p", fontsize=12)
+            page.insert_text((157, 207), "T", fontsize=7)
+            page.insert_text((165, 204), "(m)", fontsize=12)
+            page.insert_text((20, 140), "Time (s)", fontsize=10, rotate=90)
+        elif titles:
+            page.insert_text((120, 218), "Jet energy (m)", fontsize=10)
+            page.insert_text((20, 140), "Time (s)", fontsize=10, rotate=90)
+        elif units:
             page.insert_text((150, 218), "(m)", fontsize=10)
             page.insert_text((8, 110), "(s)", fontsize=10)
         shape = page.new_shape()
@@ -217,6 +225,77 @@ def test_calibration_compares_pdf_with_gemma(tmp_path, monkeypatch, numbers, tic
         assert proposals[0].get("classification_review_required", False) == (
             role in {"mixed", "visual_comparison"}
         )
+
+
+def test_axis_titles_are_read_from_pdf_text(tmp_path):
+    path = tmp_path / "titled.pdf"
+    make_pdf(path, titles=True)
+    config, evidence = propose_pdf(path)
+    assert config is not None, evidence
+    assert config["x"]["title"] == "Jet energy (m)" and config["x"]["unit"] == "m"
+    assert config["y"]["title"] == "Time (s)" and config["y"]["unit"] == "s"
+    calibration = Calibration(config)
+    assert (calibration.x.title, calibration.y.title) == ("Jet energy (m)", "Time (s)")
+    paths, _, _ = read_pdf(path, calibration, 72)
+    series = vector_series(paths, calibration)
+    assert series and series[0]["axis_titles"] == {"x": "Jet energy (m)", "y": "Time (s)"}
+    close = tmp_path / "close.pdf"
+    make_pdf(close, titles="close")
+    config, _ = propose_pdf(close)
+    assert config["x"]["title"] == "pT (m)" and config["x"]["unit"] == "m"
+    untitled = tmp_path / "untitled.pdf"
+    make_pdf(untitled, units=False)
+    config, _ = propose_pdf(untitled)
+    assert config["x"]["title"] is None and config["y"]["title"] is None
+
+
+@pytest.mark.parametrize(
+    "role, analysis_type, status",
+    [
+        ("legend", "unknown", "skipped_class"),
+        ("diagram", "diagram", "skipped_class"),
+        ("unknown", "image", "skipped_class"),
+        ("mixed", "unknown", "needs_review_classification"),
+        ("plot", "diagram", "needs_review_classification"),
+    ],
+)
+def test_no_frame_and_a_non_plot_class_skip_without_review(tmp_path, role, analysis_type, status):
+    pdf = pytest.importorskip("pymupdf")
+    from kamiknows import parsing
+    from kamiknows.common import write_manifest, write_json, write_jsonl
+    from kamiknows.plot_extractor import run_inventory, run_classification
+
+    parsed = tmp_path / "parsed"
+    root = parsed / "papers" / "synthetic" / "source"
+    root.mkdir(parents=True)
+    with pdf.open() as doc:  # boxes and an arrow: no axis frame with ticks
+        page = doc.new_page(width=320, height=240)
+        page.draw_rect(pdf.Rect(30, 80, 110, 140), color=(0, 0, 0))
+        page.draw_rect(pdf.Rect(200, 80, 280, 140), color=(0, 0, 0))
+        page.draw_line((110, 110), (200, 110), color=(0, 0, 0))
+        page.insert_text((45, 115), "Input", fontsize=10)
+        doc.save(root / "scheme.pdf")
+    tex = r"\section{Method}\begin{figure}\includegraphics{scheme.pdf}\caption{Scheme.}\end{figure}"
+    (root / "main.tex").write_text(tex)
+    (root.parent / "flat.tex").write_text(tex)
+    sections, _, _ = parsing.parse_latex(tex)
+    write_json(root.parent / "sections.json", sections)
+    write_jsonl(parsed / "papers.jsonl", [{"paper_id": "synthetic", "status": "success"}])
+    write_manifest(parsed, step="parse", params={}, inputs={}, summary={})
+    inv, classified = tmp_path / "inv", tmp_path / "classified"
+    run_inventory(parsed_dir=parsed, output_dir=inv)
+    run_classification(inventory_dir=inv, output_dir=classified)
+    hints = tmp_path / "gemma.jsonl"
+    write_jsonl(hints, [{"figure_id": "synthetic::figure::0001", "prediction": {
+        "asset_role": role, "analysis_type": analysis_type,
+        "regions": [{"asset_number": 1, "analysis_type": analysis_type, "axes": {}}]}}])
+    out = tmp_path / "cal"
+    summary = run_calibration(classified_dir=classified, parsed_dir=parsed, output_dir=out, visual_predictions=hints)
+    assert summary["status_counts"] == {status: 1}
+    report = json.loads((out / "calibration_diagnostics.jsonl").read_text())
+    assert report["reason"] == (
+        "non_numeric_class_confirmed_by_pdf" if status == "skipped_class" else "model_class_not_independently_established"
+    )
 
 
 def test_axis_calibration_does_not_require_series_selection(tmp_path, monkeypatch):
@@ -534,7 +613,8 @@ def test_model_diagram_skip_requires_independent_pdf_audit(tmp_path, numeric):
     summary = run_calibration(
         classified_dir=classified, parsed_dir=parsed, output_dir=out, visual_predictions=hints
     )
-    expected = "proposed_class_conflict" if numeric else "needs_review_classification"
+    # Without axes, the model's diagram role and the PDF agree: skipped without review.
+    expected = "proposed_class_conflict" if numeric else "skipped_class"
     assert summary["status_counts"] == {expected: 1}
     proposals = json.loads((out / "calibration_proposals.json").read_text())["plots"]
     if numeric:

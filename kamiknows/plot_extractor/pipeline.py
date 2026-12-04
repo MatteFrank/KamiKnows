@@ -142,6 +142,27 @@ def run_inventory(*, parsed_dir: Path, output_dir: Path, mode: str = "inventory"
     return summary
 
 
+def _zero_lengths(value: str) -> bool:
+    """True for a LaTeX length list that is all zeros, e.g. trim={0cm 0 0cm 0cm}."""
+    parts = value.strip().strip("{}").replace(",", " ").split()
+    pattern = r"[-+]?(\d+(\.\d*)?|\.\d+)(pt|bp|mm|cm|in|ex|em|pc|dd|cc|sp)?"
+    return bool(parts) and all(re.fullmatch(pattern, p) and float(re.match(r"[-+]?[\d.]+", p)[0]) == 0 for p in parts)
+
+
+def _changes_display(layout: dict) -> bool:
+    """Whether \\includegraphics shows something other than the whole source.
+
+    A zero trim or a zero angle shows the source unchanged; origin only matters
+    with a rotation. Anything unparseable counts as a change.
+    """
+    trim, angle = layout.get("trim"), layout.get("angle")
+    return (
+        (trim is not None and not _zero_lengths(str(trim)))
+        or layout.get("viewport") is not None
+        or (angle is not None and not _zero_lengths(str(angle)))
+    )
+
+
 def _numerical_run(directory: Path, mode: str, schema: str, filename: str, inputs: dict) -> tuple[dict, list]:
     """Read numerical runs by role; record both manifest and payload hashes."""
     manifest_path = local_path(directory, directory / "manifest.json")
@@ -285,7 +306,12 @@ def run_digitization(
             analysis_type = (
                 hint["analysis_type"] if hint else (panel.analysis_type if panel else figure.analysis_type)
             )
-            non_quantitative = analysis_type in {"diagram", "image", "mixed"}
+            # A mixed plot of several quantitative encodings (see calibration) is digitized;
+            # series of a kind the backends cannot read are then missing, which is flagged.
+            multiple_representations = bool(hint and hint.get("multiple_representations"))
+            non_quantitative = analysis_type in {"diagram", "image"} or (
+                analysis_type == "mixed" and not multiple_representations
+            )
             if hint:
                 generic = non_quantitative
             verified = [
@@ -353,6 +379,8 @@ def run_digitization(
                     record.classification["analysis_type"] = analysis_type
                     if hint:
                         record.classification["calibration_hint"] = hint
+                    if multiple_representations:
+                        record.quality["flags"].append("multiple_representations_some_series_may_be_missing")
                     if non_quantitative:
                         raise ExtractionError("skipped_generic", "non_quantitative_class: " + analysis_type)
                     if generic and not include_generic:
@@ -395,13 +423,21 @@ def run_digitization(
                         raise ExtractionError("needs_calibration", str(exc)) from exc
                     record.calibration = cal.metadata()
                     record.axes = {
-                        axis: {"scale": selected[axis]["scale"], "unit": selected[axis]["unit"]}
+                        axis: {
+                            "scale": selected[axis]["scale"],
+                            "unit": selected[axis]["unit"],
+                            "title": selected[axis].get("title"),
+                        }
                         for axis in ("x", "y")
                     }
                     if selected.get("histogram2d_panels"):
                         record.axes["panels"] = [
                             {
-                                axis: {"scale": panel[axis]["scale"], "unit": panel[axis]["unit"]}
+                                axis: {
+                                    "scale": panel[axis]["scale"],
+                                    "unit": panel[axis]["unit"],
+                                    "title": panel[axis].get("title"),
+                                }
                                 for axis in ("x", "y", "z")
                             }
                             for panel in selected["histogram2d_panels"]
@@ -413,7 +449,7 @@ def run_digitization(
                         raise ExtractionError(
                             "needs_manual_review", "selected PDF page conflicts with includegraphics page"
                         )
-                    if any(layout.get(k) is not None for k in ("trim", "viewport", "angle", "origin")):
+                    if _changes_display(layout):
                         if selected.get("extraction_scope") != "source_roi":
                             raise ExtractionError(
                                 "needs_manual_review",

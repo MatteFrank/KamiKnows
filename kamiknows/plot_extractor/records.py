@@ -12,7 +12,7 @@ DIGITIZED_SCHEMA_VERSION = "1.3"
 
 
 def series_axis_metadata(record: dict, series: dict) -> dict[str, dict]:
-    """Keep physical units separate from scale and already-applied display multipliers."""
+    """Axis title and physical unit, kept separate from scale and already-applied display multipliers."""
     axes = ("x", "y", "z") if series.get("geometry") == "histogram_2d_cells" else ("x", "y")
     result = {}
     unknown = {None, "", "unknown", "unspecified"}
@@ -27,6 +27,7 @@ def series_axis_metadata(record: dict, series: dict) -> dict[str, dict]:
         if unit in unknown:
             unit = "dimensionless" if config_unit == "" and status == "explicit" else "unspecified"
         result[axis] = {
+            "title": series.get("axis_titles", {}).get(axis) or config.get("title"),
             "unit": unit,
             "unit_status": status,
             "scale": config.get("scale", "unknown"),

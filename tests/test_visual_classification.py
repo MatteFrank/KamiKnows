@@ -108,6 +108,7 @@ def test_visual_pilot_offline_provenance_and_errors(tmp_path, monkeypatch):
                     }
                 ),
                 "done_reason": "stop",
+                **({"thinking": "A grid with a colour scale."} if json.get("think") else {}),
             }
         )
         return r
@@ -132,6 +133,16 @@ def test_visual_pilot_offline_provenance_and_errors(tmp_path, monkeypatch):
     assert figure["analysis_type"] == "histogram_2d" and figure["figure_type"] == "plot"
     recovered = run_recovery(classified_dir=out, parsed_dir=parsed, output_dir=tmp_path / "recovered")
     assert recovered["paper_results"][0]["status"] == "sources_verified"
+    # Without --think the request leaves the model default; with it, think and the budget are sent and recorded.
+    assert "think" not in calls[1][1] and manifest["params"]["think"] is None
+    calls.clear()
+    thinking = tmp_path / "thinking"
+    run_classification(output_dir=thinking, classifier="vision", think=True, num_predict=4096, **args)
+    assert calls[1][1]["think"] is True and calls[1][1]["options"]["num_predict"] == 4096
+    manifest = json.loads((thinking / "manifest.json").read_text())
+    assert manifest["params"]["think"] is True and manifest["params"]["options"]["num_predict"] == 4096
+    asset = json.loads((thinking / "asset_predictions.jsonl").read_text())
+    assert asset["thinking"] == "A grid with a colour scale." and asset["status"] == "predicted"
 
     from kamiknows.common import sha256_file
 
@@ -278,7 +289,7 @@ def test_asset_requests_cache_and_downstream_classes_are_independent(
 
     monkeypatch.setattr("kamiknows.plot_extractor.classification.requests.post", post)
 
-    def describe(*args):
+    def describe(*args, **kwargs):
         if description_outcome == "failure":
             raise ValueError("description failed")
         return {

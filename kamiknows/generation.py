@@ -275,7 +275,7 @@ def build_plan_prompt(context: dict[str, Any], catalog: Catalog) -> str:
 
 
 def solve(context: dict[str, Any], catalog: Catalog, *, model: str, options: dict[str, Any], base_url: str,
-          timeout_seconds: int) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+          timeout_seconds: int, think: bool | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Plan with the model, compute with kamiknows.compute, and let the model correct a failed plan.
 
     A plan that is malformed or that an operation refuses goes back to the
@@ -293,7 +293,7 @@ def solve(context: dict[str, Any], catalog: Catalog, *, model: str, options: dic
     for attempt in range(MAX_PLAN_ATTEMPTS):
         try:
             raw, generation = ollama_generate(prompt_text, model=model, options=options, base_url=base_url,
-                                              timeout_seconds=timeout_seconds)
+                                              timeout_seconds=timeout_seconds, think=think)
         except (requests.RequestException, RuntimeError) as exc:
             return None, {**record, "status": "backend_error", "reason": str(exc)}
         text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
@@ -399,13 +399,21 @@ def check_model(model: str, base_url: str) -> None:
 
 
 def ollama_generate(
-    prompt: str, *, model: str, options: dict[str, Any], base_url: str, timeout_seconds: int
+    prompt: str, *, model: str, options: dict[str, Any], base_url: str, timeout_seconds: int,
+    think: bool | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Ask for JSON output; retry once without the JSON constraint if the reply is empty."""
+    """Ask for JSON output; retry once without the JSON constraint if the reply is empty.
+
+    ``think`` is sent to Ollama only when set: None leaves the model default. The
+    reasoning comes back apart from the answer and is kept in the generation record;
+    its tokens count in eval_count and against num_predict.
+    """
     for response_format in ("json", None):
         payload = {"model": model, "prompt": prompt, "stream": False, "options": options}
         if response_format:
             payload["format"] = response_format
+        if think is not None:
+            payload["think"] = think
         response = requests.post(
             f"{base_url.rstrip('/')}/api/generate", json=payload, timeout=timeout_seconds
         )
@@ -413,12 +421,17 @@ def ollama_generate(
         data = response.json()
         text = (data.get("response") or "").strip()
         if text:
-            return text, {
+            generation = {
                 "format": response_format or "none",
                 "done_reason": data.get("done_reason"),
                 "eval_count": data.get("eval_count"),
                 "prompt_eval_count": data.get("prompt_eval_count"),
+                "eval_duration": data.get("eval_duration"),
+                "total_duration": data.get("total_duration"),
             }
+            if data.get("thinking"):
+                generation["thinking"] = data["thinking"]
+            return text, generation
     raise RuntimeError("Ollama returned an empty response")
 
 
@@ -498,16 +511,18 @@ def answer_question(
     base_url: str,
     timeout_seconds: int,
     catalog: Catalog | None = None,
+    think: bool | None = None,
 ) -> dict[str, Any]:
     """Generate and validate one answer; backend failures become a record, not an exception.
 
     With a catalog the solver runs first and its computed passage, if any, is
-    added to the passages the answer may cite.
+    added to the passages the answer may cite. ``think`` applies to the planner
+    and to the answer alike.
     """
     solver_record = None
     if catalog is not None:
         computed, solver_record = solve(context, catalog, model=model, options=options, base_url=base_url,
-                                        timeout_seconds=timeout_seconds)
+                                        timeout_seconds=timeout_seconds, think=think)
         if computed is not None:
             context = {**context, "passages": [*context["passages"], computed]}
     prompt_text = build_prompt(context, prompt)
@@ -522,7 +537,8 @@ def answer_question(
             (p for p in context["passages"] if p.get("evidence_type") == "computed"), None)
     try:
         raw, generation = ollama_generate(
-            prompt_text, model=model, options=options, base_url=base_url, timeout_seconds=timeout_seconds
+            prompt_text, model=model, options=options, base_url=base_url, timeout_seconds=timeout_seconds,
+            think=think,
         )
     except (requests.RequestException, RuntimeError) as exc:
         return {
@@ -624,6 +640,7 @@ def run_generation(
     base_url: str,
     num_ctx: int = 32768,
     solver: bool = False,
+    think: bool | None = None,
 ) -> dict[str, Any]:
     if prompt not in PROMPTS:
         raise ValueError(f"unknown prompt {prompt!r}; choose from {sorted(PROMPTS)}")
@@ -650,6 +667,7 @@ def run_generation(
                 base_url=base_url,
                 timeout_seconds=timeout_seconds,
                 catalog=catalog,
+                think=think,
             )
             write(answer)
             answers.append(answer)
@@ -682,6 +700,7 @@ def run_generation(
             "top_k": retrieval["params"]["top_k"],
             "source_policy": retrieval["params"]["source_policy"],
             "solver": solver,
+            "think": think,
         },
         inputs=inputs,
         summary=summary,

@@ -352,6 +352,43 @@ def _log_minor_tick_support(
     return matches if total >= 3 and matches / total >= 0.8 else 0
 
 
+def _axis_title(words: list, axis: str) -> str | None:
+    """Axis title as printed in the PDF text (e.g. 'Jet p T [GeV]'), in reading order.
+
+    A title whose words together are taller than wide is vertical. Text drawn as
+    outlines has no PDF words and gives no title.
+    """
+    if not words:
+        return None
+    height = max(w[3] for w in words) - min(w[1] for w in words)
+    width = max(w[2] for w in words) - min(w[0] for w in words)
+    vertical = axis != "x" and height > width * 1.2
+    # Words whose boxes overlap across the reading direction share a line, so a subscript
+    # stays with its symbol. Horizontal lines read top to bottom, words left to right.
+    # Vertical text reads bottom to top unless consecutive words of one PDF line run down.
+    across, along = (0, 2) if vertical else (1, 3)
+    lines: list[list] = []
+    for w in sorted(words, key=lambda w: w[across]):
+        if lines and w[across] < max(v[along] for v in lines[-1]):
+            lines[-1].append(w)
+        else:
+            lines.append([w])
+    if vertical:
+        steps = [
+            (b[1] + b[3]) - (a[1] + a[3])
+            for a in words
+            for b in words
+            if len(a) > 7 and len(b) > 7 and tuple(a[5:7]) == tuple(b[5:7]) and b[7] == a[7] + 1
+        ]
+        down = sum(s > 0 for s in steps) > sum(s < 0 for s in steps)
+        key = (lambda w: w[1] + w[3]) if down else (lambda w: -(w[1] + w[3]))
+    else:
+        key = lambda w: w[0]
+    ordered = [w for line in lines for w in sorted(line, key=key)]
+    title = " ".join(w[4] for w in ordered).strip()
+    return title[:160] or None
+
+
 def infer_axis(
     paths: list[dict], words: list, roi: list[float], axis: str
 ) -> tuple[dict | None, dict]:
@@ -462,6 +499,11 @@ def infer_axis(
         }
     units = []
     axis_words = []
+    title_words = []
+    numeric_boxes = [v["box"] for v in labels + multipliers]
+    # Below the frame the title is sought within a few label heights, so the scale of the
+    # PDF does not matter and a lower panel's text is not taken.
+    label_height = max([v["box"][3] - v["box"][1] for v in evidence] or [12.0])
     for w in words:
         beside = (
             (w[1] > b and l <= w[0] < r)
@@ -475,6 +517,13 @@ def infer_axis(
         if not beside:
             continue
         axis_words.append(w[4].lower())
+        # The title is the remaining text by the axis: no tick label or multiplier. Glyph boxes
+        # are tall and overlap, so a word is a label only if its centre lies in a label box.
+        cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        if not any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in numeric_boxes) and (
+            axis != "x" or w[1] < b + 5 * label_height
+        ):
+            title_words.append(w)
         m = re.fullmatch(r"[\[(]([A-Za-zµμ%][A-Za-z0-9µμ%./^ -]*)[\])]", w[4])
         if m:
             units.append((m[1], w[4]))
@@ -502,6 +551,8 @@ def infer_axis(
     config["unit"] = units[0][0] if len(units) == 1 else "unknown"
     config["unit_status"] = "explicit" if len(units) == 1 else "missing" if not units else "ambiguous"
     details["unit_status"] = config["unit_status"]
+    config["title"] = _axis_title(title_words, axis)
+    details["title"] = config["title"]
     return config, {**details, "reason": "axis_ticks_consistent"}
 
 
@@ -1449,7 +1500,13 @@ def run_calibration(
                 }
                 report["asset_role"] = hint.get("asset_role", "unknown")
                 report["visual_description"] = hint.get("visual_description")
-                quantitative = expected in {
+                # analysis_type=mixed on a plot means several quantitative encodings on the
+                # same axes (e.g. step histograms with point markers): numeric throughout,
+                # so the PDF decides as for any plot of unknown type. asset_role=mixed
+                # (a plot together with non-numeric parts) keeps the mixed review route.
+                report["multiple_representations"] = expected == "mixed" and report["asset_role"] == "plot"
+                route = "unknown" if report["multiple_representations"] else expected
+                quantitative = route in {
                     "line_plot",
                     "scatter_plot",
                     "histogram_1d",
@@ -1464,12 +1521,12 @@ def run_calibration(
                     "mixed",
                 }
                 report["class_role_conflict"] = quantitative and non_quantitative_role
-                model_skip = expected in {"diagram", "image", "mixed"} or (
+                model_skip = route in {"diagram", "image", "mixed"} or (
                     non_quantitative_role and not quantitative
                 )
                 report["model_skip_suggestion"] = model_skip
                 audited = None
-                if expected == "mixed":
+                if route == "mixed":
                     # A model's mixed label must not hide independently recoverable axes.
                     if path.suffix.lower() == ".pdf":
                         audited = propose_pdf(path, "unknown")
@@ -1495,7 +1552,7 @@ def run_calibration(
                     report["missing_requirements"] = [
                         "OCR has been run. Candidate axis labels and coordinate mappings require verification."
                     ]
-                    config = raster_calibration_proposal(report["ocr_evidence"], expected)
+                    config = raster_calibration_proposal(report["ocr_evidence"], route)
                     report["routing"].update(
                         attempts=["ocr"], selected="raster", fallback_reason="raster_source"
                     )
@@ -1525,15 +1582,21 @@ def run_calibration(
                         "reason": candidate_evidence["reason"],
                     }
                     if candidate is None:
+                        # Two independent signals agree that there is nothing to calibrate: the
+                        # model sees no plot (a diagram, image, legend or event comparison) and
+                        # the PDF has no axis frame with ticks. A mixed role (a plot together
+                        # with other content) or an unknown one still needs review.
+                        role = report["asset_role"]
+                        agreed = role in {"visual_comparison", "legend", "diagram", "image"} or (
+                            role not in {"mixed", "plot"} and route in {"diagram", "image"}
+                        )
                         report.update(
-                            status=(
-                                "skipped_class"
-                                if report["asset_role"] == "visual_comparison"
-                                else "needs_review_classification"
-                            ),
+                            status="skipped_class" if agreed else "needs_review_classification",
                             reason=(
                                 "qualitative_visual_comparison"
-                                if report["asset_role"] == "visual_comparison"
+                                if role == "visual_comparison"
+                                else "non_numeric_class_confirmed_by_pdf"
+                                if agreed
                                 else "model_class_not_independently_established"
                             ),
                             evidence=candidate_evidence,
@@ -1545,7 +1608,7 @@ def run_calibration(
                     report["classification_review_required"] = True
                 if (
                     (hint or figure.classification_method.startswith("vision_"))
-                    and expected
+                    and route
                     not in {
                         "line_plot",
                         "scatter_plot",
@@ -1571,7 +1634,7 @@ def run_calibration(
                     config, evidence = (
                         audited
                         if audited is not None
-                        else propose_pdf(path, expected_type=expected)
+                        else propose_pdf(path, expected_type=route)
                     )
                     report["routing"]["attempts"].append("native_pdf")
                 if config is not None and not config.get("panels_1d"):
@@ -1598,7 +1661,7 @@ def run_calibration(
                 if (
                     config is None
                     and fallback
-                    and expected in {"line_plot", "histogram_1d", "histogram_2d"}
+                    and route in {"line_plot", "histogram_1d", "histogram_2d"}
                 ):
                     inputs.update(_ocr_model_inputs())
                     report["ocr_evidence"] = ocr_axis_candidates(path)
@@ -1607,18 +1670,18 @@ def run_calibration(
                         selected="raster",
                         fallback_reason=evidence["reason"],
                     )
-                    config = raster_calibration_proposal(report["ocr_evidence"], expected)
+                    config = raster_calibration_proposal(report["ocr_evidence"], route)
                     if config is not None and report["source_inspection"]["representation"] != "raster":
                         config = _with_vector_series(path, config)
                         if not config.get("raster_extraction"):
                             report["routing"]["selected"] = "pymupdf"
                 elif config is not None:
                     report["routing"]["selected"] = "raster" if config.get("raster_extraction") else "pymupdf"
-                report["calibration_type"] = evidence.get("calibration_type", expected)
+                report["calibration_type"] = evidence.get("calibration_type", route)
                 report["routing_reason"] = evidence.get("routing_reason")
                 panels = evidence.get("panels") or [evidence]
                 axes = ["x", "y"] + (
-                    ["z"] if evidence.get("calibration_type", expected) == "histogram_2d" else []
+                    ["z"] if evidence.get("calibration_type", route) == "histogram_2d" else []
                 )
                 checks = [
                     {
@@ -1664,7 +1727,7 @@ def run_calibration(
                             digitization_readiness="prototype_raster_backend",
                         )
                     report["digitization_readiness"] = config.get("digitization_readiness", "not_assessed")
-                elif expected:
+                elif route:
                     no_labels = any(
                         c["matched_labels"] == 0 and c["reason"] == "fewer_than_three_unambiguous_ticks"
                         for c in checks
@@ -1708,6 +1771,7 @@ def run_calibration(
                     "asset_id": r["asset_id"],
                     "panel_id": r.get("panel_id"),
                     "analysis_type": r["expected_type"],
+                    "multiple_representations": r.get("multiple_representations", False),
                     "hint_source": r["hint_source"],
                 }
                 for r in reports

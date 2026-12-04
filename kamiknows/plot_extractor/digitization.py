@@ -61,6 +61,7 @@ class Axis:
     slope: float
     intercept: float
     residuals: list[float]
+    title: str | None = None
 
     def value(self, position: float) -> float:
         value = self.slope * finite(position) + self.intercept
@@ -111,7 +112,8 @@ class Axis:
         direction = "increasing" if slope > 0 else "decreasing"
         if config.get("direction", direction) != direction:
             raise ValueError("axis direction contradicts anchors")
-        return cls(scale, config["unit"], slope, intercept, residuals)
+        title = config.get("title")
+        return cls(scale, config["unit"], slope, intercept, residuals, title if isinstance(title, str) else None)
 
 
 class Calibration:
@@ -176,6 +178,7 @@ def series_record(spec: dict, points: list, calibration: Calibration, geometry: 
         "observable": spec.get("observable"),
         "coordinate_definition": spec.get("coordinate_definition"),
         "units": {"x": calibration.x.unit, "y": calibration.y.unit},
+        "axis_titles": {"x": calibration.x.title, "y": calibration.y.title},
         "geometry": geometry,
         "x": x,
         "y": y,
@@ -778,6 +781,7 @@ def histogram2d_series(path: Path, config: dict) -> list[dict]:
                 "coordinate_definition": "visible cell/block bounds with colorbar-inverted Z estimates",
                 "geometry": "histogram_2d_cells",
                 "units": {"x": cal.x.unit, "y": cal.y.unit, "z": zaxis.unit},
+                "axis_titles": {"x": cal.x.title, "y": cal.y.title, "z": zaxis.title},
                 "x": [],
                 "y": [],
                 "z": [],
@@ -1026,6 +1030,7 @@ def _pixel_cells(image: Any, config: dict, scale: float) -> list[dict]:
             "coordinate_definition": "visible pixel blocks with colorbar-inverted Z estimates",
             "geometry": "histogram_2d_cells",
             "units": {"x": cal.x.unit, "y": cal.y.unit, "z": zaxis.unit},
+            "axis_titles": {"x": cal.x.title, "y": cal.y.title, "z": zaxis.title},
             "x": [],
             "y": [],
             "z": [],

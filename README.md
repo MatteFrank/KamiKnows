@@ -21,6 +21,8 @@ repository, the commands, the output files and the review workflow.
 [KamiKnows_plot_extraction.pdf](docs/plot_extractor/KamiKnows_plot_extraction.pdf)
 explains plot extraction step by step, with the plot questions and how the
 models answer them.
+[KamiKnows_compute.pdf](docs/compute/KamiKnows_compute.pdf) explains the
+solver: the operations, the plans, the computed passage and the answers.
 
 > Automatic checks validate formats and citation labels. They do not prove
 > that an answer is scientifically correct: that is what the manual review
@@ -71,7 +73,8 @@ tests/                offline tests (no network, no Ollama, no models)
 data/input/           arXiv id lists (corpora)
 data/questions/       questions files: questions + expected answers, one file per evaluation set
 docs/plot_extractor/  plot extraction guide, QA results and slides
-docs/slides/          source of both slide decks (build_slides.py, fonts, images)
+docs/compute/         compute and solver slides
+docs/slides/          source of the three slide decks (build_slides.py, fonts, images)
 outputs/              run directories (not versioned)
 KamiKnows_pipeline.pdf  slides: visual version of this README
 ```
@@ -316,6 +319,7 @@ python scripts/generate.py \
 | `--num-predict` | max answer tokens (default 1024; 512 truncated some answers) |
 | `--num-ctx` | model context in tokens (default 32768), fixed so long contexts are never cut by a server default |
 | `--solver` | plan and compute plot numbers with `kamiknows.compute` before answering (needs a retrieval over chunks built with `--digitized-dir`) |
+| `--think` | `on`/`off`: ask a reasoning model to think, or not, before planning and answering (the same setting for both); omitted, the model default applies. The reasoning is stored in each record's `generation.thinking` and its tokens count against `--num-predict`, so raise it with `on` |
 | `--temperature`, `--top-p`, `--timeout-seconds`, `--base-url` | generation and server settings |
 
 Answers are written one by one, so an interrupted job keeps what it finished.
@@ -404,7 +408,10 @@ The script:
 1. starts Ollama from `/storage-hpc/kamiknows` on a port derived from the job id;
 2. waits until it answers;
 3. runs the command with `--base-url` appended (do not pass it yourself);
-4. copies `slurm.log` and `ollama.log` into the command's `--output-dir`.
+4. records GPU utilization, memory use and power once per second with
+   `nvidia-smi` for the whole job, and prints when the command starts and ends;
+5. copies `slurm.log`, `ollama.log` and the GPU log `gpu.csv` into the
+   command's `--output-dir`.
 
 The live log is `outputs/_slurm_logs/<job-name>-<job-id>.log`. The defaults
 are 1 GPU, 4 CPUs, 16 GB and 1 hour; override them on the command line
@@ -454,11 +461,11 @@ compute_<evalset>_<plans>[_<variant>]
 | chunker | `word`, `sentence`, `semantic`; suffixes: `nobm` = `--exclude-backmatter`, `fd100` = `--cut-policy first_drop --min-words 100`, `plotcards` = `--digitized-dir` |
 | retriever | `tfidf`, `dense` (add the model if not MiniLM, e.g. `dense-e5`) |
 | sources | `explicit` = `--source-policy explicit_arxiv`, `allsrc` = `none` |
-| model | `qwen06b`, `qwen4b`, `mistral7b`, ... |
+| model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
 | evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl` |
 | plans | where the executed plans come from: `expected` = the `expected_plan` annotations |
 | classifier | `vision` (Gemma) or `text` |
-| variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default) |
+| variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default), `thinkon`/`thinkoff` = `--think on`/`off`, `mixedplots` = calibration (and runs built on it) where a plot classified `mixed` with role `plot` is calibrated as a plot instead of a class conflict, `axistitles` = calibration and digitization that read axis titles from the PDF, skip assets whose non-plot class the PDF confirms, and treat a zero LaTeX trim as no crop, `timing` = an existing configuration run again only to measure time and resources (`gpu.csv` for GPU jobs, `/usr/bin/time -v` in the SLURM log for CPU jobs) |
 
 Retries append `_retry<N>`.
 
@@ -607,11 +614,12 @@ digitization report a reason instead of guessing when axes are ambiguous or a
 layout is unsupported; original bins, counts and uncertainties are never
 inferred; steps drawn below the plot frame are listed without a value. The
 guide explains which vector paths count as data and why. On the fastcalo corpus
-one automatic calibration and one digitization of all 224 images give 141
-digitized images (488 series: 55 2D maps, 259 step histograms, 174 curves); the
-other 83 report why they were not digitized (mostly axes without a reliable
-calibration and figures cropped by `\includegraphics`). Manual review of the
-digitized values is pending.
+one automatic calibration and one digitization of all 224 images, with the
+Gemma 4 31B classification and the axis titles read from the PDF, give 164
+digitized images (562 series: 57 2D maps, 331 step histograms, 174 curves); the
+other 60 report why they were not digitized (mostly non-plots confirmed by the
+PDF, figures cropped by `\includegraphics` and tick labels that are not PDF
+text). Manual review of the digitized values is pending.
 
 - [Plot extraction guide](docs/plot_extractor/guide.md): how each step works, outputs, limits, code.
 - [Slides](docs/plot_extractor/KamiKnows_plot_extraction.pdf): the same chain step by step, with examples.
@@ -674,13 +682,17 @@ differences) and the manifest. An outcome is `computed`, `declined` (the plan
 says the data cannot answer), `not_computable` (an operation refused, with the
 reason) or `invalid_plan` (a malformed plan).
 
+- [Slides](docs/compute/KamiKnows_compute.pdf): the solver from the question to
+  the cited answer, with the operations and real plans.
+
 ## Rebuild the slides
 
 ```bash
 python docs/slides/build_slides.py
 ```
 
-Rebuilds `KamiKnows_pipeline.pdf` and
-`docs/plot_extractor/KamiKnows_plot_extraction.pdf`. The slide content is in
+Rebuilds `KamiKnows_pipeline.pdf`,
+`docs/plot_extractor/KamiKnows_plot_extraction.pdf` and
+`docs/compute/KamiKnows_compute.pdf`. The slide content is in
 `docs/slides/build_slides.py`, the layout helpers in `docs/slides/deck.py`;
 fonts (SIL Open Font License / DejaVu license) and images are in the same folder.

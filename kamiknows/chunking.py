@@ -781,8 +781,11 @@ def _data_lines(entries: list, raw_series: dict[str, dict], labels: dict[str, st
             lines.append(f"- {label}: values not usable ({entry.reason}).")
             continue
         series, info = entry.series, describe(entry.series)
+        # The printed axis title says what an axis is (e.g. jet transverse momentum), not only X or Y.
+        titles = raw_series[entry.source["series_id"]].get("axis_titles") or {}
+        titled = lambda name: f' titled "{titles[name]}"' if titles.get(name) else ""
         axes = ", ".join(
-            f"{name.upper()}{' (colour)' if axis['role'] == 'value' and series.dim == 2 else ''} in "
+            f"{name.upper()}{' (colour)' if axis['role'] == 'value' and series.dim == 2 else ''}{titled(name)} in "
             f"{axis['unit'] if axis['unit'] != 'unknown' else 'an unestablished unit'} ({axis['scale']})"
             for name, axis in info["axes"].items()
         )

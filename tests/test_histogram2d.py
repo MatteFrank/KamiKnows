@@ -84,7 +84,7 @@ def test_missing_required_2d_information(tmp_path, kwargs):
 
 
 @pytest.mark.parametrize("second_format", ["pdf", "png"])
-@pytest.mark.parametrize("second_type", ["histogram_2d", "diagram", "image", "mixed"])
+@pytest.mark.parametrize("second_type", ["histogram_2d", "diagram", "image", "mixed", "mixed_plot"])
 def test_gemma_routing_mismatch_section_and_automatic_html(tmp_path, second_type, second_format, monkeypatch):
     from kamiknows import parsing
     from kamiknows.common import write_manifest, write_json, write_jsonl
@@ -126,11 +126,13 @@ def test_gemma_routing_mismatch_section_and_automatic_html(tmp_path, second_type
             {
                 "figure_id": f"synthetic::figure::{i:04d}",
                 "prediction": {
-                    "analysis_type": "histogram_2d" if i == 1 else second_type,
+                    # mixed_plot: several quantitative encodings on one plot (asset_role=plot).
+                    "analysis_type": "histogram_2d" if i == 1 else second_type.removesuffix("_plot"),
+                    **({"asset_role": "plot"} if i == 2 and second_type == "mixed_plot" else {}),
                     "regions": [
                         {
                             "asset_number": 1,
-                            "analysis_type": "histogram_2d" if i == 1 else second_type,
+                            "analysis_type": "histogram_2d" if i == 1 else second_type.removesuffix("_plot"),
                             "axes": {
                                 a: {
                                     "presence": "present",
@@ -156,7 +158,8 @@ def test_gemma_routing_mismatch_section_and_automatic_html(tmp_path, second_type
         else (
             "needs_raster_calibration"
             if second_format == "png"
-            else "needs_review_axes" if second_type == "histogram_2d" else "proposed_class_conflict"
+            else "needs_review_axes" if second_type == "histogram_2d"
+            else "proposed_raster" if second_type == "mixed_plot" else "proposed_class_conflict"
         )
     )
     if second_status == "needs_raster_calibration":
@@ -165,12 +168,13 @@ def test_gemma_routing_mismatch_section_and_automatic_html(tmp_path, second_type
     page = (output / "review.html").read_text()
     assert 'id="hint-mismatches"' in page and "synthetic::figure::0002" in page
     assert "axis Z" in page
-    if second_format == "png" and second_type != "mixed":
+    if second_format == "png" and second_type not in {"mixed", "mixed_plot"}:
         assert "OCR observations — unverified" in page
         assert len(json.loads((output / "calibration_proposals.json").read_text())["plots"]) == 1
-    assert ("Missing requirements" in page) == (
-        second_type != "mixed" and (second_format == "png" or second_type == "histogram_2d")
-    )
+    if second_type != "mixed_plot":
+        assert ("Missing requirements" in page) == (
+            second_type != "mixed" and (second_format == "png" or second_type == "histogram_2d")
+        )
     assert json.loads((output / "manifest.json").read_text())["params"]["mode"] == "calibrate"
     result = run_digitization(
         classified_dir=classified,
@@ -183,6 +187,16 @@ def test_gemma_routing_mismatch_section_and_automatic_html(tmp_path, second_type
     if second_type == "mixed" and second_format == "pdf":
         proposals = json.loads((output / "calibration_proposals.json").read_text())["plots"]
         assert proposals[1]["classification_review_required"] is True
+    if second_type == "mixed_plot":
+        # Not a class conflict: classified as several representations, digitized, flagged.
+        document = json.loads((output / "calibration_proposals.json").read_text())
+        assert not any(p.get("classification_review_required") for p in document["plots"])
+        assert [c["multiple_representations"] for c in document["classifications"]] == [False, True]
+        records = [json.loads(line) for line in (tmp_path / "digitized" / "digitized_data.jsonl").open()]
+        second = next(r for r in records if r["figure_id"] == "synthetic::figure::0002")
+        assert second["extraction_status"] != "skipped_generic"
+        assert "multiple_representations_some_series_may_be_missing" in second["quality"]["flags"]
+        return
     second_extraction = (
         ("needs_calibration" if second_format == "pdf" else "unsupported")
         if second_type == "histogram_2d"

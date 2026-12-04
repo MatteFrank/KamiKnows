@@ -22,6 +22,47 @@ def test_parse_response_json_wrapped_and_invalid():
     assert "json_parse_error" in warnings
 
 
+def test_ollama_generate_sends_think_only_when_set(monkeypatch):
+    payloads = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            reply = {"response": '{"answer": "x"}', "done_reason": "stop", "eval_count": 7}
+            return {**reply, "thinking": "Check C1 first."} if payloads[-1].get("think") else reply
+
+    def post(url, json, timeout):
+        payloads.append(json)
+        return Response()
+
+    monkeypatch.setattr(generation.requests, "post", post)
+    kwargs = dict(model="m", options={}, base_url="http://x", timeout_seconds=5)
+    _, record = generation.ollama_generate("q", **kwargs)
+    assert "think" not in payloads[-1] and "thinking" not in record
+    _, record = generation.ollama_generate("q", think=False, **kwargs)
+    assert payloads[-1]["think"] is False and "thinking" not in record
+    _, record = generation.ollama_generate("q", think=True, **kwargs)
+    assert payloads[-1]["think"] is True and record["thinking"] == "Check C1 first."
+
+
+def test_generation_passes_think_to_every_call(retrieval_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(generation, "check_model", lambda model, base_url: None)
+    seen = []
+
+    def generate(prompt, **kwargs):
+        seen.append(kwargs.get("think"))
+        return json.dumps({"answer_status": "insufficient_evidence", "answer": "No."}), {"done_reason": "stop"}
+
+    monkeypatch.setattr(generation, "ollama_generate", generate)
+    generation.run_generation(retrieval_dir=retrieval_dir, output_dir=tmp_path / "qa", model="m", prompt="grounded",
+                              question_ids=None, temperature=0.0, top_p=0.9, num_predict=64, timeout_seconds=5,
+                              base_url="http://x", think=True)
+    assert seen and all(value is True for value in seen)
+    assert read_manifest(tmp_path / "qa", "generate")["params"]["think"] is True
+
+
 def test_validate_citations():
     def answer(status, text, citations):
         return {

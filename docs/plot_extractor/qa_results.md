@@ -10,7 +10,7 @@ or two questions is within noise.
 | | |
 |---|---|
 | Questions | `data/questions/fastcalo_plots_values.jsonl`: 10 pairs, 20 questions (18 answerable, 2 to refuse). Pairs 1-6 are the questions of `fastcalo_plots.jsonl`; pairs 7-10 ask for values other than peaks (a given bin, the first bin where one histogram overtakes the other, a local maximum in a range, a given heatmap cell) |
-| Plot data | one automatic calibration and one digitization of all 224 images of the corpus: 141 digitized (488 series: 55 2D maps, 259 step histograms, 174 curves), 83 with the reason they were not |
+| Plot data | one automatic calibration and one digitization of all 224 images of the corpus: 141 digitized (488 series: 55 2D maps, 259 step histograms, 174 curves), 83 with the reason they were not. The later chain (Gemma 4 31B classification, axis titles) digitizes 164 (562 series); the figures of the questions and their values are the same |
 | Chunks | sentence chunker, back matter excluded, plus one plot chunk per image: 224 plot chunks, series named by colour and drawing ([guide, step 5](guide.md#5-ingest-into-the-chunks)) |
 | Retrieval | dense MiniLM, `explicit_arxiv`, top-5, at most one plot chunk per figure (`--max-plots-per-figure 1`) |
 | Generation | `grounded` prompt, question restated, context 32768 tokens, temperature 0, `--solver` (planner with up to 3 plans) |
@@ -58,6 +58,43 @@ reference answers within 1%.
   setting, not of worse data: the plots of the questions and their values are
   identical in both.
 - Near-identical runs differ by one or two questions; read the trend.
+
+## Larger models
+
+Same chunks, retrieval and solver as the current configuration; one change:
+the model. Checked against the reference answers by inspection; expert review
+pending.
+
+| Model | `--think` | Solver result | Correct of 18 | Refused of 2 | 20 questions |
+|---|---|---|---|---|---|
+| Qwen3.8 27B (`qwen3.8:27b`) | on | 15/20 | 15 (+1 partial) | 2 | 6.5 min, 1 H100 |
+| Qwen3.8 27B | off | 14/20 | 14 (+1 partial) | 2 | 4.6 min, 1 H100 |
+| `mistral-medium-3.5:128b` | off | 15/20 | 14 | 2 | 14.6 min, 2 H100 |
+| Qwen3 4B (table above) | default | 12/20 | 7 (+1 partial) | 2 | |
+
+- Qwen3.8 27B with reasoning misses pair 2 (it compares the y instead of the
+  η cell: partial in the figure-reference variant, a separation of 0 in the
+  natural one) and the natural question of pair 3, where retrieval returns
+  Figure 6 and the model declines. 6 of the 20 plans needed a correction, and
+  all 6 ended in correct answers. Without reasoning, the natural question of
+  pair 1 is planned on the wrong panel (16.78 MeV) and pair 2 natural is
+  declined.
+- The 128B model (its embedded system prompt names it Mistral-Small-4-119B)
+  answers tersely, plans pair 1 natural on the wrong panel, abstains on pair 2
+  after computing, and answers the natural question of pair 3 from the wrong
+  figure (615 GeV): a confident wrong number where the 27B declines. It is four
+  times slower on twice the GPUs and not better.
+- Text questions (`fastcalo_paired.jsonl`, semantic chunks, dense, top 5):
+  Qwen3.8 27B with reasoning answers 10 of 16 correctly (+2 partial), 2 wrong,
+  2 abstentions (the U-net generator is not in the retrieved passages), and
+  refuses 4 of 4: the same count as Qwen3 4B with the restated question, with
+  more detailed answers. Without reasoning it answers 12 and abstains on 4
+  answerable questions (correctness not checked).
+- Resources, measured with the GPU log of `run_ollama.slurm` in timing reruns
+  without reasoning: 20 plot questions take 3.8 min at 71 % mean GPU use and
+  20 GiB of GPU memory; 20 text questions 1.7 min, 60 %, 20 GiB; the Gemma 4
+  31B classification of the 224 images 10.5 min, 53 %, 23 GiB. The 128B model
+  used 40 % on average and up to 47 GiB on each of its two GPUs.
 
 ## Reading histograms drawn in pieces or filled
 

@@ -43,6 +43,16 @@ def build_parser() -> argparse.ArgumentParser:
     classify.add_argument("--describe-skipped", action="store_true")
     classify.add_argument("--prepare-only", action="store_true")
     classify.add_argument("--prepared-images-dir", type=Path)
+    classify.add_argument(
+        "--think",
+        choices=["on", "off"],
+        help="ask a reasoning model to think before answering (on) or not (off); default: the model's own",
+    )
+    classify.add_argument(
+        "--num-predict", type=int, default=768,
+        help="maximum tokens per answer, reasoning included (default: 768; raise it with --think on)",
+    )
+    classify.add_argument("--timeout-seconds", type=int, default=180, help="per request (default: 180)")
 
     upstream = argparse.ArgumentParser(add_help=False)
     upstream.add_argument("--parsed-dir", type=Path, required=True)
@@ -110,8 +120,10 @@ def main(argv: list[str] | None = None) -> int:
             or args.prepared_images_dir
             or args.figure_ids
             or args.asset_ids
+            or args.think
         ):
-            parser.error("asset selection and image preparation require --classifier vision")
+            parser.error("asset selection, image preparation and --think require --classifier vision")
+        kwargs["think"] = None if args.think is None else args.think == "on"
     if command == "digitize" and not 72 <= args.raster_dpi <= 300:
         parser.error("--raster-dpi must be between 72 and 300")
     functions = {

@@ -40,6 +40,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout-seconds", type=int, default=300, help="per answer (default: 300)")
     parser.add_argument("--solver", action="store_true",
                         help="plan and compute plot numbers with kamiknows.compute before answering")
+    parser.add_argument("--think", choices=["on", "off"],
+                        help="ask a reasoning model to think before planning and answering (on) or not (off); "
+                             "reasoning tokens count against --num-predict (default: the model's own default)")
     parser.add_argument("--base-url", default="http://127.0.0.1:11434",
                         help="Ollama server; set by run_ollama.slurm (default: http://127.0.0.1:11434)")
     args = parser.parse_args(argv)
@@ -48,7 +51,8 @@ def main(argv: list[str] | None = None) -> int:
                                  prompt=args.prompt, question_ids=args.question_ids,
                                  temperature=args.temperature, top_p=args.top_p, num_predict=args.num_predict, num_ctx=args.num_ctx,
                                  timeout_seconds=args.timeout_seconds, base_url=args.base_url,
-                                 solver=args.solver)
+                                 solver=args.solver,
+                                 think=None if args.think is None else args.think == "on")
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"generate failed: {exc}", file=sys.stderr)
         return 1
