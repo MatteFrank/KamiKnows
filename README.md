@@ -469,25 +469,27 @@ Ollama. Sources: `/usr/bin/time -v` in the SLURM log, `sacct`, and the
 
 | Step | Runs on | Workload | Wall time | CPU busy | Peak RAM | GPU |
 |---|---|---|---:|---:|---:|---|
-| `parse.py` | login node, network | 5 papers → 81 sections, 28 equations | 27 s² | 1% | 36 MB | — |
+| `parse.py` | login node, network | 5 papers → 81 sections, 28 equations | 27 s\*\* | 1% | 36 MB | — |
 | `extract_plots.py inventory` | CPU | 5 papers → 58 figures, 224 files | 10 s | 5% | 37 MB | — |
-| `extract_plots.py classify --classifier vision --model gemma4:31b --think off` | 1 H100 | 224 files: 188 requests, 36 cached, 36 descriptions | 10 min 28 s (2.8 s/file) | — | 16 GB¹ | 22.7 GiB peak, 73% busy, ~385 W |
+| `extract_plots.py classify --classifier vision --model gemma4:31b --think off` | 1 H100 | 224 files: 188 requests, 36 cached, 36 descriptions | 10 min 28 s (2.8 s/file) | — | 16 GB\* | 22.7 GiB peak, 73% busy, ~385 W |
 | `extract_plots.py calibrate` | CPU, 1 core | 224 files → 186 proposals | 5 min 44 s (1.5 s/file) | 96% | 1.5 GB | — |
 | `extract_plots.py digitize` | CPU | 224 files → 164 digitized, 562 series | 34 s | 63% | 0.55 GB | — |
 | `chunk.py semantic --plots` | CPU | 5 papers → 169 chunks, 1155 boundaries | 3 min 4 s | 31% | 1.1 GB | — |
 | `chunk.py sentence --digitized-dir` | CPU | 5 papers + 224 plots → 334 chunks | 8 s | 29% | 0.2 GB | — |
 | `retrieve.py --retriever dense` (paired) | CPU | 20 questions × 169 chunks | 2 min 27 s | 18% | 0.95 GB | — |
 | `retrieve.py --retriever dense` (plotvalues) | CPU | 20 questions × 334 chunks | 2 min 57 s | 32% | 0.95 GB | — |
-| `generate.py --model qwen3.8:27b --solver --think off` | 1 H100 | 20 questions | 3 min 46 s (11 s/question) | — | 16 GB¹ | 20.2 GiB peak, 90% busy, ~463 W |
-| `generate.py --model Almawave/Velvet:14b --solver`³ | 1 H100 | 20 questions | 6 min 37 s (20 s/question) | — | 10 GB | 14.7 GiB peak, 82% busy, ~441 W |
-| `generate.py --model Almawave/Velvet:14b` (paired)³ | 1 H100 | 20 questions | 1 min 16 s (4 s/question) | — | 16 GB¹ | 14.7 GiB peak, 77% busy, ~414 W |
+| `generate.py --model qwen3.8:27b --solver --think off` | 1 H100 | 20 questions | 3 min 46 s (11 s/question) | — | 16 GB\* | 20.2 GiB peak, 90% busy, ~463 W |
+| `generate.py --model Almawave/Velvet:14b --solver`\*\*\* | 1 H100 | 20 questions | 6 min 37 s (20 s/question) | — | 10 GB | 14.7 GiB peak, 82% busy, ~441 W |
+| `generate.py --model Almawave/Velvet:14b` (paired)\*\*\* | 1 H100 | 20 questions | 1 min 16 s (4 s/question) | — | 16 GB\* | 14.7 GiB peak, 77% busy, ~414 W |
 
-¹ SLURM peak resident memory of the whole job, Ollama server included: it
+\* SLURM peak resident memory of the whole job, Ollama server included: it
 reaches the 16 GB allocation.
-² Measured again on 10 Dec 2026 with the current parser: two requests per paper,
+
+\*\* Measured again on 10 Dec 2026 with the current parser: two requests per paper,
 3 s apart as arXiv asks, so about 6 s per paper whatever the machine.
-³ 10 Dec 2026, on the passages of the current chain. Velvet is slower than
-Qwen3.8 27B (3.5 min) on the plot questions because 14 of its 20 plans fail
+
+\*\*\* 10 Dec 2026, on the passages of the current chain. Velvet is slower than
+Qwen3.8 27B on the same passages (3.5 min) on the plot questions because 14 of its 20 plans fail
 validation after 3 attempts.
 Its answers: [Plot QA results](docs/plot_extractor/qa_results.md#current-chain-10-dec-2026-parser-fixes-symbols-and-velvet).
 
