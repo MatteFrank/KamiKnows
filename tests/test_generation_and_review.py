@@ -320,6 +320,9 @@ def test_solver_computes_and_adds_a_citable_passage(monkeypatch):
     assert ("Series handles:\n- blue curve: p::a1/blue (domain axes: x in GeV; value axis: y in A.U.)"
             in prompts[0] and "argextremum(" in prompts[0])
     assert len(answer["solver"]["attempts"]) == 1
+    # The planner also reads the text passages, which may say what an axis measures, and must not guess.
+    assert "Text passages:\n[C1] Results (arXiv:1.1)\nWe show jets." in prompts[0]
+    assert "If no passage says which axis or series it" in prompts[0]
     assert "[C3]" in prompts[1] and 'A passage of type "computed"' in prompts[1]
     assert answer["citation_validation"]["status"] == "valid"
 

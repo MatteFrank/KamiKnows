@@ -31,6 +31,111 @@ def test_parse_latex_sections_and_equations():
     assert warnings == []
 
 
+def test_section_headings_with_nested_braces():
+    tex = (r"\begin{document}\section{Detector\label{sec:det}} A."
+           r"\section{\texorpdfstring{$H\to\gamma\gamma$ channel}{H->gg channel}} B."
+           r"\subsection*{Results} C.\end{document}")
+    sections = parsing.extract_sections(tex)
+    assert [(s["heading"], s["level"], s["text"]) for s in sections] == [
+        ("Detector", 1, "A."), ("H->gg channel", 1, "B."), ("Results", 2, "C.")]
+
+
+def test_section_headings_expand_simple_macros_and_drop_footnotes():
+    tex = ("\\newcommand\\cf{\\textsc{CaloFlow}}\\def\\Wjets{W+jets}\\newcommand{\\ck}[1]{CK: #1}"
+           "\\providecommand{\\beq}{\\begin{equation}}\\begin{document}"
+           "\\section{\\cf} A.\\subsection{Sampling from \\cf} B.\\subsubsection{\\Wjets{} background} C."
+           "\\section{Gluon fusion\\footnote{D.~de Florian, {M.} Grazzini}} D.\\section{\\beq x} E.\\end{document}")
+    assert [s["heading"] for s in parsing.extract_sections(tex)] == [
+        "CaloFlow", "Sampling from CaloFlow", "W+jets background", "Gluon fusion", "x"]
+
+
+def test_tex_symbol_table_is_available():
+    # The symbol table comes from a private matplotlib module: fail loudly if it changes.
+    assert len(parsing.TEX_SYMBOLS) > 500
+    assert {"eta": "η", "pm": "±", "to": "→", "times": "×"}.items() <= parsing.TEX_SYMBOLS.items()
+    assert "hat" in parsing.ACCENTS and "hat" not in parsing.TEX_SYMBOLS
+
+
+@pytest.mark.parametrize("latex,text", [
+    (r"the short direction ($\eta$) of the first layer", "the short direction (η) of the first layer"),
+    (r"$m_H = 125.09 \pm 0.24$~GeV in $H\to\gamma\gamma$", "m_H = 125.09 ± 0.24 GeV in H→γγ"),
+    (r"$\sigma\sim 10\,\mathrm{fb}$, $\Delta\phi < \pi/2$, $\leq 3\times10^{-4}$", "σ∼ 10 fb, Δϕ < π/2, ≤ 3×10^(-4)"),
+    (r"$E_{\rm inc}$ and $p_{T}$", "E_inc and p_T"),
+    (r"Schr\"odinger, \'etude, \c{c}a, $\hat{x}$, \AA", "Schrödinger, étude, ça, x̂, Å"),
+    (r"$\frac{1}{2}$, $\frac{a+b}{\sqrt{x}}$, $\log(x)$", "1/2, (a+b)/(√x), log(x)"),
+    (r"5\%, \$3, \{a\}, 3--5 and \emph{a}\unknown{b}", "5%, $3, {a}, 3–5 and a b"),
+])
+def test_clean_latex_text_keeps_symbols(latex, text):
+    assert parsing.clean_latex_text(latex) == text
+
+
+def test_clean_latex_text_expands_the_authors_macros():
+    macros = {"cf": r"\textsc{CaloFlow}", "Hgg": r"\ensuremath{H\to\gamma\gamma}"}
+    assert parsing.clean_latex_text(r"\cf\ and the \Hgg{} channel", macros) == "CaloFlow and the H→γγ channel"
+
+
+def test_text_before_first_section_is_front_matter():
+    tex = r"\begin{document}We observe a new boson. \section*{Acknowledgments} Thanks.\end{document}"
+    sections = parsing.extract_sections(tex)
+    assert [(s["section_id"], s["heading"], s["text"]) for s in sections] == [
+        ("sec_001", "Front matter", "We observe a new boson."), ("sec_002", "Acknowledgments", "Thanks.")]
+
+
+def test_adjacent_inline_maths_are_not_a_display_equation():
+    tex = ("\\begin{document}\\section{Signal} tails ($<$$10\\%$) of the peak.\n\n"
+           "\\section{Background} A fit $$ b = 1 $$ here.\\end{document}")
+    sections, equations, _ = parsing.parse_latex(tex)
+    assert [s["heading"] for s in sections] == ["Signal", "Background"]
+    assert [e["raw_latex"] for e in equations] == ["$$ b = 1 $$"]
+    assert equations[0]["section_id"] == "sec_002"
+
+
+def test_false_display_openings_do_not_swallow_sections():
+    tex = ("\\begin{document}\\section{Title page} Copyright\\\\[1mm] CERN.\n\n"
+           "\\providecommand{\\beq}{\\begin{equation}}\n\n"
+           "\\section{Physics} A fit \\[ b = 1 \\] here.\n\n\\section{More} End \\begin{equation} x \\end{equation}"
+           "\\end{document}")
+    sections, equations, _ = parsing.parse_latex(tex)
+    assert [s["heading"] for s in sections] == ["Title page", "Physics", "More"]
+    assert [(e["raw_latex"], e["section_id"]) for e in equations] == [
+        ("\\[ b = 1 \\]", "sec_002"), ("\\begin{equation} x \\end{equation}", "sec_003")]
+
+
+def test_comment_lines_inside_a_display_equation_keep_it_whole():
+    tex = ("\\begin{document}\\section{Model} The loss\n\\begin{equation}\n  V = a\n"
+           "  % b + c\n  %\n  + d\n\\end{equation}\nis minimised.\\end{document}")
+    sections, equations, _ = parsing.parse_latex(tex)
+    assert len(equations) == 1 and "+ d" in equations[0]["raw_latex"]
+    assert "% b" not in equations[0]["raw_latex"]
+    assert sections[0]["text"] == "The loss [EQUATION_001] is minimised."
+
+
+def test_bibliography_starts_references_section():
+    tex = ("\\begin{document}\\section{Results} Text.\\printbibliography "
+           "{\\Large The ATLAS Collaboration} G. Aad\\section{Appendix} More.\\end{document}")
+    sections = parsing.extract_sections(tex)
+    assert [(s["heading"], s["text"]) for s in sections] == [
+        ("Results", "Text."), ("References", "The ATLAS Collaboration G. Aad"), ("Appendix", "More.")]
+
+
+def test_main_tex_ignores_commented_preamble(tmp_path):
+    (tmp_path / "authlist.tex").write_text(
+        "%\\documentclass{article}\n%\\begin{document}\n" + "A. Author,\n" * 5000)
+    (tmp_path / "higgs.tex").write_text(LATEX)
+    assert parsing.select_main_tex_file(tmp_path).name == "higgs.tex"
+
+
+def test_main_tex_is_master_that_inputs_chapters(tmp_path):
+    (tmp_path / "report.tex").write_text(
+        "\\documentclass{book}\\begin{document}\\input{chapter1}\\input{chapter2}\\end{document}")
+    (tmp_path / "chapter1.tex").write_text("\\section{One} " + "text " * 4000)
+    (tmp_path / "chapter2.tex").write_text("\\section{Two} " + "text " * 4000)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "note.tex").write_text(
+        "\\documentclass{article}\\begin{document}" + "note " * 5000 + "\\end{document}")
+    assert parsing.select_main_tex_file(tmp_path).name == "report.tex"
+
+
 def test_flatten_inlines_inputs(tmp_path):
     (tmp_path / "main.tex").write_text("\\documentclass{article}\\input{body}")
     (tmp_path / "body.tex").write_text("BODY \\input{missing}")
@@ -62,6 +167,31 @@ def test_ids_and_paper_ids(tmp_path):
     ids.write_text("# corpus\narXiv:1705.02355v2\nhttps://arxiv.org/abs/2106.05285v3  # note\n1705.02355v2\n")
     assert parsing.read_id_list(ids) == ["1705.02355v2", "2106.05285v3"]
     assert parsing.paper_id_for("1705.02355v2") == "1705_02355v2"
+
+
+def test_arxiv_get_waits_between_requests_and_retries_rate_limit(monkeypatch):
+    class Response:
+        def __init__(self, status_code, headers=None):
+            self.status_code, self.headers = status_code, headers or {}
+
+    responses = [Response(429, {"Retry-After": "7"}), Response(200)]
+    sleeps = []
+    monkeypatch.setattr(parsing.requests, "get", lambda url, **kwargs: responses.pop(0))
+    monkeypatch.setattr(parsing.time, "sleep", sleeps.append)
+    monkeypatch.setattr(parsing.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(parsing, "_last_request", 99.0)
+
+    assert parsing.arxiv_get("https://arxiv.org/e-print/1").status_code == 200
+    assert sleeps == [2.0, 7.0, 3.0]
+
+
+def test_arxiv_get_returns_last_rate_limited_response(monkeypatch):
+    class Response:
+        status_code, headers = 503, {}
+
+    monkeypatch.setattr(parsing.requests, "get", lambda url, **kwargs: Response())
+    monkeypatch.setattr(parsing.time, "sleep", lambda seconds: None)
+    assert parsing.arxiv_get("https://arxiv.org/e-print/1").status_code == 503
 
 
 def test_run_parsing_records_failures(tmp_path, monkeypatch):

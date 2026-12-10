@@ -178,9 +178,12 @@ def _text_evidence(
 
 
 def reference_contexts(
-    flat_tex: str, labels: list[str], *, protect_references: bool = True
+    flat_tex: str, labels: list[str], *, protect_references: bool = True, macros: dict[str, str] | None = None
 ) -> list[dict[str, Any]]:
-    """Collect exact-label reference sentences within paragraphs and sections."""
+    """Collect exact-label reference sentences within paragraphs and sections.
+
+    ``macros`` are the paper's macros without arguments, expanded in the returned text.
+    """
     document = scan(flat_tex)
     chars = list(document.text)
     for env in document.environments:
@@ -238,10 +241,10 @@ def reference_contexts(
             {
                 "labels": targets,
                 "flat_span": [start, stop],
-                "sentence": clean_latex_text(text[start:stop]),
+                "sentence": clean_latex_text(text[start:stop], macros),
                 "sentence_raw": text[start:stop],
                 "window_span": [window_start, window_end],
-                "window": clean_latex_text(text[window_start:window_end]),
+                "window": clean_latex_text(text[window_start:window_end], macros),
                 "decisive": len(targets) == 1 and len(refs) == 1,
             }
         )

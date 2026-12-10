@@ -96,6 +96,85 @@ pending.
   31B classification of the 224 images 10.5 min, 53 %, 23 GiB. The 128B model
   used 40 % on average and up to 47 GiB on each of its two GPUs.
 
+## Current chain (10 Dec 2026): parser fixes, symbols and Velvet
+
+Run again on 10 Dec 2026, one GPU job per model and question set, to fix the
+state of the chain. What differs from the configurations above:
+
+- **Parser fixes** found on the Higgs papers: front matter, a `References`
+  section at the bibliography, headings with nested braces, macros and
+  footnotes, comment-only lines inside equations. On fastcalo: 70 → 81
+  sections, the same 28 equations, `flat.tex` identical for all five papers,
+  so plot extraction is unchanged.
+- **Symbols kept**: the text used to drop every LaTeX command, Greek letters
+  and operators included, so "The short direction in the first layer
+  ($\eta$)" reached the model as "The short direction in the first layer ( )".
+  TeX symbols now become Unicode (η, ±, →), in text chunks, captions and plot
+  cards alike.
+- **Plot chunks from the current digitization** (Gemma 4 31B classification:
+  164 digitized images). The results above came from an earlier digitization
+  whose cards gave each axis a unit but not its printed title, a gap closed
+  since. When the printed titles do not tell the axes apart (both heatmap axes
+  of 1705.02355 Figure 1 are titled "Cell ID"), the card now says so.
+- **The planner reads the text passages** too, and ties a quantity named by
+  the question to an axis only through what a passage states.
+
+Retrieval: the parser fixes alone change neither the metrics nor the passages
+(except a heading, "CaloFlow" instead of "Section 4"). With the symbols, text
+questions keep 14/16 hits (MRR 0.633 instead of 0.660: two hits move to rank
+5); plot questions find the paper for 20/20 and the required series for 18/20
+(the natural questions of pairs 2 and 3 miss; 19/20 with the steppaths
+chunks), MRR 0.8975. A first version of the new cards also ranked the axis
+notes: the same sentence on many heatmaps made them look alike and dropped
+the required series to 16/20, so the notes are now shown but not ranked.
+
+Plot questions (`fastcalo_plots_values.jsonl`, `--solver`, by inspection):
+
+| Model | Solver: computed | Correct of 18 | Refused of 2 | 20 questions |
+|---|---|---|---|---|
+| Qwen3 4B | 11/20 | 7 (+1 partial) | 2 | 1.6 min |
+| Mistral 7B | 5/20 (12 invalid plans) | 1 (+1 partial) | 1 | 2.0 min |
+| Qwen3.8 27B, `--think off` | 13/20 | 13 (+1 partial) | 2 | 3.5 min |
+| Velvet 14B (`Almawave/Velvet:14b`) | 0/20 (14 invalid plans, 1 backend error) | 0 | 2 | 6.6 min |
+
+- **Pair 2 and the axes.** 1705.02355 never names η or φ: the axes are
+  described only in its companion paper, 1712.10321, which the figure-reference
+  question does not search. Qwen3 4B now declines it, saying that no passage
+  links η to an axis: the right outcome for this question. Qwen3.8 27B still
+  takes η for the Y axis and answers "0 cells apart" (counted partial, as
+  before: "within one cell" is right, for the wrong reason).
+- Qwen3.8 27B gets one more answer than without the symbols (pair 10
+  figure-reference, 0.70 MeV, now computed on the right heatmap); it still
+  plans pair 1 natural on a deeper layer and declines pair 10 natural.
+- Mistral 7B answers one of the two count questions with "246", the number
+  of bins.
+- **Velvet 14B** answers none of the plot questions: no plan passes
+  validation. Its plans failed for 6 questions before the planner prompt
+  gained the text passages and for 14 after: the longer prompt makes it worse.
+  When it answers, it reads both axes as "logarithmic in an unestablished
+  unit". One planner request ended in an Ollama HTTP 500 with no cause in the
+  server log (in the run before, four did): a backend error, not answer
+  quality.
+
+Text questions (`fastcalo_paired.jsonl`, semantic chunks, dense, top 5, no
+solver; answer statuses, correctness checked by inspection for Velvet only):
+
+| Model | Answered of 16 answerable | Refused of 4 | 20 questions |
+|---|---|---|---|
+| Qwen3 4B | 10 | 4 | 0.5 min |
+| Mistral 7B | 16 | 4 | 0.5 min |
+| Qwen3.8 27B, `--think off` | 12 | 4 | 2.4 min |
+| Velvet 14B | 8 (4 correct, 2 partial) | 4 | 1.3 min |
+
+- Velvet abstains on 8 answerable questions with an empty JSON (no answer,
+  no limitation). Its pair 5 answers say that Flow II models the total
+  deposited energy (it models the shower shapes); two answers are a JSON
+  object written inside the `answer` field; 5 answers cite no passage label.
+  Without the symbols it answered 6 (2 correct).
+- Velvet runs through the same prompts, with its own Ollama template; the
+  context is set to 32768 tokens (model default 16384, trained 131072). It uses
+  14.7 GiB of GPU memory, against 20.2 GiB for Qwen3.8 27B.
+
 ## Reading histograms drawn in pieces or filled
 
 A digitization of every image first gave 119 digitized images. Of the 105

@@ -20,7 +20,7 @@ from deck import ACCENT, HERE, LEFT, MUTED, RIGHT, Deck, esc  # noqa: E402
 
 ROOT = HERE.parents[1]
 ASSETS = HERE / "assets"
-DATE = "19/11/2026"
+DATE = "10/12/2026"
 AUTHORS = "E. Apicella, F. Corchia, M. Franchini"
 
 # Plot questions (fastcalo_plots_values.jsonl, 18 answerable + 2 to refuse), by inspection; review pending.
@@ -40,6 +40,31 @@ does not use, the wrong axis.</li>
 questions, often does not use it, and invents values when its plans fail.</li>
 <li>Near-identical runs differ by one or two questions: with 20 questions, read the trend, not the last digit.
 By inspection; expert review pending.</li></ul>"""
+
+
+# Same chunks, retrieval and solver as RESULTS_ROWS; one change: the model. By inspection; review pending.
+LARGER_ROWS = [
+    ["Qwen3.8 27B (<code>qwen3.8:27b</code>)", "on", "15 / 20", "15 (+1 partial)", "2", "6.5 min, 1 H100"],
+    ["Qwen3.8 27B", "off", "14 / 20", "14 (+1 partial)", "2", "4.6 min, 1 H100"],
+    ["Mistral Medium 3.5 128B", "off", "15 / 20", "14", "2", "14.6 min, 2 H100"],
+    ["Velvet 14B (<code>Almawave/Velvet:14b</code>)*", "default", "0 / 20", "0", "2", "6.6 min, 1 H100"],
+    ["Qwen3 4B (table above)", "default", "12 / 20", "7 (+1 partial)", "2", ""]]
+LARGER_HEADER = ["Model", "<code>--think</code>", "Solver result", "Correct of 18", "Refused of 2", "20 questions"]
+LARGER_WIDTHS = [0.32, 0.11, 0.13, 0.16, 0.12, 0.16]
+
+
+def larger_models(deck: Deck) -> None:
+    s = deck.slide("Larger models, same chain")
+    s.table((LEFT, 112, RIGHT, 270), LARGER_HEADER, LARGER_ROWS, LARGER_WIDTHS)
+    s.html((LEFT, 285, RIGHT, 470), """<ul class="small">
+<li>Same chunks, retrieval and solver; one change, the model. A 27B model doubles the correct answers of Qwen3 4B.</li>
+<li><code>--think on</code> asks a reasoning model to think before planning and answering: one more correct answer,
+40% more time. The reasoning is stored in <code>generation.thinking</code>.</li>
+<li>Every model refuses both count questions: the drawing cannot give the original number of events.</li>
+<li>* Velvet: on the current chain (10 Dec). 14 plans invalid after 3 attempts, 1 Ollama error;
+on the text questions it answers 8 of 16 (4 correct, 2 partial) and abstains with an empty answer elsewhere.
+On the same chain Qwen3.8 27B gets 13 (+1 partial).</li>
+<li>By inspection against the reference answers; expert review pending.</li></ul>""")
 
 
 def overview() -> Deck:
@@ -111,9 +136,11 @@ runs; versioned files never refer to them.</p>""")
 <code>\\subsection</code>, <code>\\subsubsection</code>.</li>
 <li>Citations become <code>[REF]</code>; display equations become <code>[EQUATION_001]</code>
 placeholders, saved with their LaTeX and context.</li>
+<li>Text before the first section becomes <code>Front matter</code>; the bibliography starts <code>References</code>.
+Headings keep nested braces and expand the author's macros.</li>
 <li>PDF-only papers are recorded as <code>failed</code>, never guessed.</li>
 <li>The figure files stay in <code>source/</code>: plot extraction reuses this same run.</li></ul>""")
-    s.html((LEFT, 330, 470, 390), '<p class="muted">Current corpus: <b>5 papers, 70 sections, 28 equations</b> '
+    s.html((LEFT, 330, 470, 390), '<p class="muted">Current corpus: <b>5 papers, 81 sections, 28 equations</b> '
            '(CaloGAN, WGAN, CaloFlow, ...).</p>')
     s.code((500, 112, RIGHT, 200), """
 python scripts/parse.py \\
@@ -132,7 +159,7 @@ papers/<id>/flat.tex, source/""", "OUTPUT")
     s = deck.slide("Plot extraction: numbers from the figures")
     for i, (title, body, foot) in enumerate([
         ("Inventory", "Captions, labels and figure files from the parse run.", "figures.jsonl"),
-        ("Classify", "Gemma 3 4B says what each image is: plot type, axes, panels.", "asset_predictions.jsonl"),
+        ("Classify", "Gemma 4 31B says what each image is: plot type, axes, panels.", "asset_predictions.jsonl"),
         ("Calibrate", "Match tick labels to tick marks; fit linear or log10 axes.", "calibration_proposals.json"),
         ("Digitize", "Read vector paths or colour cells through the axes.", "digitized_data.jsonl")]):
         x = LEFT + i * 222
@@ -142,7 +169,7 @@ papers/<id>/flat.tex, source/""", "OUTPUT")
     s.code((LEFT, 265, RIGHT, 385), """
 python scripts/extract_plots.py inventory --parsed-dir $PARSED --output-dir $INVENTORY
 sbatch scripts/run_ollama.slurm scripts/extract_plots.py classify --classifier vision \\
-  --model gemma3:4b --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CLASSIFIED
+  --model gemma4:31b --think off --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CLASSIFIED
 python scripts/extract_plots.py calibrate --classified-dir $CLASSIFIED --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CALIBRATED
 python scripts/extract_plots.py digitize --classified-dir $CLASSIFIED --inventory-dir $INVENTORY --parsed-dir $PARSED \\
   --calibration-file $CALIBRATED/calibration_proposals.json --output-dir $DIGITIZED
@@ -300,8 +327,8 @@ sbatch --job-name=KK-qa-qwen4b scripts/run_ollama.slurm \\
     s.html((LEFT, 225, 560, 460), """<ul>
 <li>Starts the shared Ollama from <code>/storage-hpc/kamiknows</code> on a port derived from the job id.</li>
 <li>Waits until it answers, runs the command and appends <code>--base-url</code>.</li>
-<li>Copies <code>slurm.log</code> and <code>ollama.log</code> into the run folder. Live log:
-<code>outputs/_slurm_logs/</code>.</li>
+<li>Logs GPU use, memory and power every second (<code>gpu.csv</code>) and copies it, <code>slurm.log</code> and
+<code>ollama.log</code> into the run folder. Live log: <code>outputs/_slurm_logs/</code>.</li>
 <li>1 GPU, 4 CPUs, 16 GB, 1 h by default; override with <code>sbatch --time=02:00:00</code>.</li>
 <li>Gemma classification uses the same runner. Parse, chunk, retrieve, calibrate and digitize run on CPU.</li></ul>""")
     s.code((590, 112, RIGHT, 190), """
@@ -320,6 +347,24 @@ python scripts/chat.py --dataset-dir outputs/chunks_... \\
   --model qwen3:4b-instruct""", size=8.6)
     s.html((590, 325, RIGHT, 470), '<p class="muted small">Run the two blocks separately; <code>exit</code> frees '
            'the GPU. Each question is independent; turns are saved in <code>outputs/chat/</code>.</p>')
+
+    s = deck.slide("Time and resources")
+    s.table((LEFT, 108, RIGHT, 372), ["Step", "Runs on", "fastcalo workload", "Wall time", "Peak RAM", "GPU"], [
+        ["parse", "login node", "5 papers (3 s between arXiv requests)", "27 s", "36 MB", ""],
+        ["inventory", "CPU", "58 figures, 224 files", "10 s", "37 MB", ""],
+        ["classify, Gemma 4 31B", "1 H100", "224 files", "10 min 28 s", "", "22.7 GiB, ~385 W"],
+        ["calibrate", "CPU, 1 core", "224 files", "5 min 44 s", "1.5 GB", ""],
+        ["digitize", "CPU", "224 files, 562 series", "34 s", "0.55 GB", ""],
+        ["chunk semantic / sentence + plots", "CPU", "169 / 334 chunks", "3 min 4 s / 8 s", "1.1 / 0.2 GB", ""],
+        ["retrieve dense", "CPU", "20 questions", "2.5-3 min", "0.95 GB", ""],
+        ["generate, Qwen3.8 27B, solver", "1 H100", "20 questions", "3 min 46 s", "", "20.2 GiB, ~463 W"],
+        ["generate, Velvet 14B, solver", "1 H100", "20 questions", "6 min 37 s", "", "14.7 GiB, ~441 W"]],
+        [0.27, 0.12, 0.2, 0.15, 0.11, 0.15])
+    s.html((LEFT, 382, RIGHT, 470), '<ul class="small"><li>CPU jobs: 8 CPUs, 32 GB; GPU jobs: 1 H100 80GB, 4 CPUs, '
+           '16 GB, plus about 15 s to start Ollama. Code of 4 Dec 2026; parse and Velvet measured on 10 Dec.</li>'
+           '<li>CPU steps use one core and at most 1.5 GB: more CPUs do not help. Chunking and retrieval mostly wait '
+           'on loading libraries and MiniLM.</li>'
+           '<li>Reasoning on: 6.5 min for the same 20 questions; Mistral Medium 128B: 14.6 min on 2 H100.</li></ul>')
 
     s = deck.slide("Every run is traceable")
     s.code((LEFT, 112, 450, 265), """
@@ -455,7 +500,7 @@ PARSED=outputs/parsed_fastcalo                     # existing parse run: no new 
 INVENTORY=outputs/figures_fastcalo_inventory_v1  CLASSIFIED=outputs/figures_fastcalo_classified_vision_v1
 CALIBRATED=outputs/calibrations_fastcalo_auto_v1  DIGITIZED=outputs/plots_fastcalo_auto_v1
 python scripts/extract_plots.py inventory --parsed-dir $PARSED --output-dir $INVENTORY
-sbatch scripts/run_ollama.slurm scripts/extract_plots.py classify --classifier vision --model gemma3:4b \\
+sbatch scripts/run_ollama.slurm scripts/extract_plots.py classify --classifier vision --model gemma4:31b --think off \\
   --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CLASSIFIED
 python scripts/extract_plots.py calibrate --classified-dir $CLASSIFIED --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CALIBRATED
 python scripts/extract_plots.py digitize --classified-dir $CLASSIFIED --inventory-dir $INVENTORY --parsed-dir $PARSED \\
@@ -490,15 +535,16 @@ file resolved against <code>\\graphicspath</code>, its format and SHA-256.</li>
 
     s = deck.slide("2 · Classify: what is in each image")
     s.html((LEFT, 112, 440, 345), """<ul>
-<li>Each figure file is rendered to PNG and sent alone to <b>Gemma 3 4B</b> through Ollama (temperature 0,
-JSON schema).</li>
+<li>Each figure file is rendered to PNG and sent alone to <b>Gemma 4 31B</b> through Ollama (temperature 0,
+JSON schema, <code>--think off</code>).</li>
 <li>Gemma returns: role (<code>plot</code>, <code>diagram</code>, <code>legend</code>, ...), representation
 (<code>histogram_1d</code>, <code>histogram_2d</code>, <code>line_plot</code>, <code>scatter_plot</code>, ...),
 panels, and for each axis whether numbers and units are visible.</li>
-<li>The prediction only routes calibration. It never supplies numbers and never overrides what the PDF shows.</li>
+<li>The prediction only routes calibration. It never supplies numbers and never overrides what the PDF shows:
+a <code>mixed</code> image whose role is <code>plot</code> is calibrated as a plot.</li>
 <li><code>--classifier text</code>: caption keywords only, no GPU.</li></ul>""")
-    s.table((LEFT, 355, 440, 470), ["Gemma, 58 figures", ""], [
-        ["histogram_2d / histogram_1d", "14 / 14"], ["mixed / scatter / line / unknown", "22 / 4 / 1 / 3"]], [0.62, 0.38])
+    s.table((LEFT, 355, 440, 470), ["Gemma 4 31B, 58 figures", ""], [
+        ["histogram_2d / histogram_1d", "24 / 9"], ["mixed / line / diagram / unknown", "15 / 5 / 1 / 4"]], [0.62, 0.38])
     s.code((470, 112, RIGHT, 330), """
 {"asset_role": "plot",
  "analysis_type": "histogram_2d",
@@ -513,7 +559,7 @@ panels, and for each axis whether numbers and units are visible.</li>
  "reason": "The image shows a heatmap with a colorbar..."}""", "GEMMA ANSWER FOR gamma_0_geant.pdf", size=8.8)
     s.code((470, 335, RIGHT, 470), """
 sbatch scripts/run_ollama.slurm scripts/extract_plots.py \\
-  classify --classifier vision --model gemma3:4b \\
+  classify --classifier vision --model gemma4:31b --think off \\
   --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CLASSIFIED""", "COMMAND (GPU)", size=9)
 
     s = deck.slide("3 · Calibrate: from page points to physical values")
@@ -598,17 +644,18 @@ frame: refused, the height is clipped.</li>
     s = deck.slide("What has been digitized so far")
     s.table((LEFT, 112, 560, 330), ["Run", "Files", "Result"], [
         ["Calibration, all figure files (automatic)", "224", "186 proposals; the rest flagged for review"],
-        ["Digitization, all figure files (automatic, one run)", "224", "141 digitized images, 488 series"],
-        ["&nbsp;&nbsp;by geometry", "", "55 2D maps, 259 step histograms, 174 curves"],
-        ["<b>In the chunks</b>", "224", "<b>224 plot chunks</b>: 141 images with values, 83 without"]],
+        ["Digitization, all figure files (automatic, one run)", "224", "164 digitized images, 562 series"],
+        ["&nbsp;&nbsp;by geometry", "", "57 2D maps, 331 step histograms, 174 curves"],
+        ["<b>In the chunks</b>", "224", "<b>224 plot chunks</b>: 164 images with values, 60 without"]],
         [0.45, 0.12, 0.43])
     s.html((585, 112, RIGHT, 470), """
 <div class="h">Current coverage</div>
 <ul class="small">
 <li>One calibration and one digitization run cover every figure file; chunking and the solver read
 that single folder.</li>
-<li>The 83 images without values get a chunk saying why: 34 axes not calibrated, 32 cropped by
-<code>\\includegraphics</code> (trim, clip), 8 class conflicts, 6 generic, 3 unreadable pixel geometry.</li>
+<li>Axis titles are read from the PDF; assets whose non-plot class the PDF confirms are skipped.</li>
+<li>The 60 images without values get a chunk saying why: 36 without calibrated axes (mostly non-plots
+confirmed by the PDF and tick labels that are not PDF text), 22 flagged for manual review, 2 generic.</li>
 <li>Only 3 of the 224 files are bitmaps (PNG); 221 are PDFs.</li>
 <li>The visual report is checked by hand for a sample; a full review is the next step.</li>
 </ul>""")
@@ -753,6 +800,7 @@ for values other than peaks.</li>
     s.table((LEFT, 112, RIGHT, 300), ["Configuration (20 plot questions)", "Qwen3 4B", "Mistral 7B"],
             RESULTS_ROWS, [0.52, 0.24, 0.24])
     s.html((LEFT, 310, RIGHT, 470), RESULTS_NOTE)
+    larger_models(deck)
 
     s = deck.slide("Answers, good and bad")
     s.code((LEFT, 112, 470, 290), """
@@ -797,7 +845,7 @@ Reference: x (eta) 47.544 vs 46.995, 0.549 apart
     s.html((480, 112, RIGHT, 470), """
 <div class="h">Next steps</div>
 <ul class="small">
-<li>Read figures cropped by <code>\\includegraphics</code> (32 files) and calibrate the 34 remaining axes; select narrow histograms without picking up legends.</li>
+<li>Read the 22 images flagged for review (e.g. cropped by <code>\\includegraphics</code>) and tick labels that are not PDF text; select narrow histograms without picking up legends.</li>
 <li>Full review of the visual report.</li>
 <li>Expert review of the plot answers; a larger question set with hand-written plans.</li>
 <li>Better retrieval of the right panel for natural questions.</li>
@@ -810,7 +858,7 @@ PARSED=outputs/parsed_fastcalo  INVENTORY=outputs/figures_fastcalo_inventory_v1 
 CALIBRATED=outputs/calibrations_fastcalo_auto_v1  DIGITIZED=outputs/plots_fastcalo_auto_v1  CHUNKS=outputs/chunks_fastcalo_sentence_plots_v1
 RETRIEVAL=outputs/retrieval_sentence_plots_dense_explicit_plotvalues_top5  ANSWERS=outputs/qa_sentence_plots_dense_explicit_qwen4b_plotvalues_top5
 python scripts/extract_plots.py inventory --parsed-dir $PARSED --output-dir $INVENTORY
-sbatch scripts/run_ollama.slurm scripts/extract_plots.py classify --classifier vision --model gemma3:4b \\
+sbatch scripts/run_ollama.slurm scripts/extract_plots.py classify --classifier vision --model gemma4:31b --think off \\
        --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CLASSIFIED
 python scripts/extract_plots.py calibrate --classified-dir $CLASSIFIED --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CALIBRATED
 python scripts/extract_plots.py digitize --classified-dir $CLASSIFIED --inventory-dir $INVENTORY --parsed-dir $PARSED \\
@@ -895,7 +943,7 @@ Series(series_id="<asset>/path_2",
        caveats=("values estimate the displayed figure ...",))""", "ONE SERIES (BLUE HISTOGRAM OF 1805.00850 FIG. 1)", size=8.6)
     s.html((500, 315, RIGHT, 470), """<div class="label">CATALOG</div>
 <p class="small">Maps a handle <code>&lt;asset_id&gt;/&lt;series_id&gt;</code> to its Series, or to the reason there is
-none (<i>plot not digitized (extraction status: needs_calibration)</i>). fastcalo: 488 series, 83 images without
+none (<i>plot not digitized (extraction status: needs_calibration)</i>). fastcalo: 562 series, 60 images without
 values.</p>""")
 
     s = deck.slide("Units, unknowns and refusals")
@@ -1159,6 +1207,7 @@ and say so when the number could not be computed.</li>
     s.table((LEFT, 112, RIGHT, 330), ["Configuration (20 plot questions)", "Qwen3 4B", "Mistral 7B"], RESULTS_ROWS,
             [0.52, 0.24, 0.24])
     s.html((LEFT, 340, RIGHT, 470), RESULTS_NOTE)
+    larger_models(deck)
 
     s = deck.slide("What still fails")
     s.html((LEFT, 112, 450, 470), """
@@ -1166,16 +1215,18 @@ and say so when the number could not be computed.</li>
 <ul class="small">
 <li>A valid plan for the wrong quantity (the global maxima instead of the value at 505 GeV), or the right
 number without what the answer needs (a crossing coordinate without its bin): the answer model abstains.</li>
-<li>The wrong axis: cards give units but not axis titles (η, φ), so "along η" can become <code>y</code>.</li>
+<li>The wrong axis: the figure titles both heatmap axes "Cell ID", and only the companion paper says which is η.
+Cards now say when titles do not tell the axes apart, and the planner reads the text passages: Qwen3 4B
+declines for that reason, Qwen3.8 27B still takes η for <code>y</code>.</li>
 <li>Many similar plots in the context: declines although the right plot is there, the wrong panel of the
 right figure, or a correct computed number that the answer model does not trust.</li>
 <li>Mistral 7B often ends without a valid plan after 3 attempts, and invents values when nothing is computed.</li></ul>""")
     s.html((480, 112, RIGHT, 470), """
 <div class="h">Elsewhere</div>
 <ul class="small">
-<li><b>Retrieval</b>: with one plot chunk per figure the required series is reached for 19 / 20 questions;
-one natural question still gets another figure of the right paper.</li>
-<li><b>Coverage</b>: 141 of the 224 plotted images have values; the others can only be refused.</li>
+<li><b>Retrieval</b>: with one plot chunk per figure the required series is reached for 18 / 20 questions on the
+current chain (19 / 20 on the earlier one); two natural questions get another figure of the right paper.</li>
+<li><b>Coverage</b>: 164 of the 224 plotted images have values; the others can only be refused.</li>
 <li><b>Evaluation</b>: 20 questions, inspected by hand; one or two questions are within noise. Expert review and a
 larger question set with plans are next.</li></ul>""")
 

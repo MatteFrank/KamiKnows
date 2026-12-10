@@ -131,6 +131,11 @@ Use only the series handles listed with the plot passages below, and the axis na
 to each handle, exactly as written. A panel of a multi-panel figure also lists the other panels
 of its figure: use the panel the question is about, as the caption and the panel positions tell.
 
+The question may name a quantity in its own words (a physical variable, a direction, a sample).
+Tie it to an axis or a series only through what a passage states: axis titles and units, the
+caption, the panel positions, or the text passages. If no passage says which axis or series it
+is, do not guess: return {"not_computable": "<what is not stated>"}.
+
 Return only one JSON object, one of:
 1. A plan: {"steps": [{"id": "a", "op": "<operation>", "args": {...}}, ...], "result": ["$a", ...]}
 2. {"not_computable": "<reason>"} when the requested number cannot be derived from the plotted
@@ -248,10 +253,13 @@ def _handle_line(name: str, handle: str, catalog: Catalog) -> str:
 
 def build_plan_prompt(context: dict[str, Any], catalog: Catalog) -> str:
     """The planner sees the operations, the plot passages with their handles, and the question."""
-    blocks = []
+    blocks, texts = [], []
     for passage in context["passages"]:
         link = passage.get("plot_link")
         if not link:
+            # Text passages can say what a plot does not, e.g. which quantity an axis measures.
+            texts.append(f"[{passage['label']}] {passage['section_heading']} (arXiv:{passage['arxiv_id']})\n"
+                         f"{passage['text']}")
             continue
         lines = [f"[{passage['label']}] {passage['section_heading']} (arXiv:{passage['arxiv_id']})", passage["text"],
                  "Series handles:"]
@@ -270,6 +278,7 @@ def build_plan_prompt(context: dict[str, Any], catalog: Catalog) -> str:
         PLANNER_INSTRUCTIONS.replace("<CATALOGUE>", catalogue()),
         "Question:", context["question"], "",
         "Plot passages:", "\n\n".join(blocks), "",
+        *(["Text passages:", "\n\n".join(texts), ""] if texts else []),
         "Write the JSON object for this question:", context["question"],
     ])
 

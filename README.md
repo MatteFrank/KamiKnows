@@ -40,14 +40,15 @@ solver: the operations, the plans, the computed passage and the answers.
 8. [Step 5: review](#step-5-review)
 9. [Interactive chat](#interactive-chat)
 10. [Running on SLURM](#running-on-slurm)
-11. [Run directories and naming](#run-directories-and-naming)
-12. [Outputs index](#outputs-index)
-13. [Questions files](#questions-files)
-14. [Tests](#tests)
-15. [Models and licenses](#models-and-licenses)
-16. [Plot extraction](#plot-extraction)
-17. [Compute](#compute)
-18. [Rebuild the slides](#rebuild-the-slides)
+11. [Time and resources](#time-and-resources)
+12. [Run directories and naming](#run-directories-and-naming)
+13. [Outputs index](#outputs-index)
+14. [Questions files](#questions-files)
+15. [Tests](#tests)
+16. [Models and licenses](#models-and-licenses)
+17. [Plot extraction](#plot-extraction)
+18. [Compute](#compute)
+19. [Rebuild the slides](#rebuild-the-slides)
 
 ## Repository layout
 
@@ -152,6 +153,24 @@ Downloads metadata and the LaTeX source (e-print) of each paper, inlines
 `[REF]`, equations become `[EQUATION_nnn]` placeholders linked to
 `equations.json`. PDF-only papers are recorded as `failed`.
 
+The text before the first section (the abstract, or the whole body of a
+letter) becomes a `Front matter` section, and the bibliography starts a
+`References` section, which `--exclude-backmatter` drops together with the
+author lists of the ATLAS and CMS collaborations. Headings keep nested braces
+(`\label`, `\texorpdfstring`), expand the author's macros without arguments
+(`\section{\cf}` with `\newcommand\cf{CaloFlow}`) and drop footnotes. The
+main file is the standalone document (`\documentclass`, not commented out)
+that is largest with its `\input` files inlined. Requests to arXiv are spaced
+by 3 s, as arXiv asks, and a rate-limit answer (429, 503) is retried.
+
+The text keeps its symbols: every TeX symbol that matplotlib's mathtext knows
+(Greek letters, operators, relations, arrows) becomes its Unicode character,
+so `$125.09 \pm 0.24$` and `$H\to\gamma\gamma$` read "125.09 ± 0.24" and
+"H→γγ". Accents are composed (`\'e` → é, `\hat{x}` → x̂), fractions and roots
+stay readable (`a/b`, `√x`), sub- and superscripts keep their grouping
+(`10^(-4)`), and the author's macros without arguments are expanded in the
+text as in the headings. Any other command is dropped and its arguments kept.
+
 ```bash
 python scripts/parse.py \
   --ids-file data/input/arxiv_ids_fastCalo_5fulltext.txt \
@@ -202,6 +221,14 @@ lists every panel (`figure_panels`), so a retrieved chunk leads to the data
 that `scripts/compute.py` and the solver work on. Plots that could not be
 digitized get a chunk too, saying why. Panel positions are shown but left out
 of the ranking text. The text chunks are unchanged.
+
+The axes line gives each axis its printed title, unit and scale. When the
+printed titles do not tell the axes apart (both axes of a heatmap titled
+"Cell ID", or an axis without a title), the card says so: which quantity each
+axis measures has to come from the paper text. A 2D map also gives its grid
+size per axis (e.g. 95 × 3), which papers often use to describe their axes.
+These notes are shown to the model but left out of the ranking text, where the
+same sentence on many plots would only make them look alike.
 
 **How the semantic chunker decides.** Every sentence is embedded
 (`--embedding-model`, default `all-MiniLM-L6-v2`). At each sentence boundary
@@ -293,9 +320,12 @@ the model first acts as a planner. It sees the plot passages with the compute
 handle of each series (and of every panel of the same figure), the axis names
 and units, and the catalogue of operations of `kamiknows/compute/registry.py`,
 and writes a JSON plan (see [Compute](#compute)), or declines when the plot
-cannot give the number (original counts, bin edges, uncertainties). The plan
-runs on the digitized data linked to the retrieved chunks, never on other
-plots. A plan that is malformed or that an operation refuses goes back to the
+cannot give the number (original counts, bin edges, uncertainties). It also
+reads the text passages, which may say what a plot does not (which quantity an
+axis measures), and it ties a quantity named by the question to an axis or a
+series only through what a passage states; otherwise it declines instead of
+guessing. The plan runs on the digitized data linked to the retrieved chunks,
+never on other plots. A plan that is malformed or that an operation refuses goes back to the
 planner with the exact error (with the operation signature), up to 3 plans;
 a correction must be a plan, not a refusal. The results join the passages as
 one more labelled passage of type `computed`, with the expression that
@@ -421,9 +451,55 @@ configure installation paths and logs. Scheduler bootstrap output is
 `slurm-<job-id>.out` in the submission checkout (ignored by git).
 
 Comparing several models or prompts means several `sbatch` calls, one output
-directory each. Parse, chunk and retrieve run fine on the login node (dense
-retrieval and semantic chunking use the cached local encoder; runtime depends
-on CPU allocation and passage lengths).
+directory each. Parse, inventory, calibrate, digitize, chunk and retrieve run
+on CPU, on the login node or as a CPU job (dense retrieval and semantic
+chunking use the cached local encoder); only classification with
+`--classifier vision` and generation need a GPU. Measured times and resources
+are in [Time and resources](#time-and-resources).
+
+## Time and resources
+
+Measured on the fastcalo corpus (5 papers, 58 figures, 224 figure files) with
+the run tag `timing` (2 Dec 2026, the code of commit 33e9479). CPU steps ran as
+SLURM jobs with 8 CPUs and 32 GB (parse on the login node); GPU steps ran
+through `scripts/run_ollama.slurm` on one NVIDIA H100 80GB with 4 CPUs and
+16 GB. Wall time is the command alone; a GPU job adds about 15 s to start
+Ollama. Sources: `/usr/bin/time -v` in the SLURM log, `sacct`, and the
+`gpu.csv` of the run.
+
+| Step | Runs on | Workload | Wall time | CPU busy | Peak RAM | GPU |
+|---|---|---|---:|---:|---:|---|
+| `parse.py` | login node, network | 5 papers → 81 sections, 28 equations | 27 s² | 1% | 36 MB | — |
+| `extract_plots.py inventory` | CPU | 5 papers → 58 figures, 224 files | 10 s | 5% | 37 MB | — |
+| `extract_plots.py classify --classifier vision --model gemma4:31b --think off` | 1 H100 | 224 files: 188 requests, 36 cached, 36 descriptions | 10 min 28 s (2.8 s/file) | — | 16 GB¹ | 22.7 GiB peak, 73% busy, ~385 W |
+| `extract_plots.py calibrate` | CPU, 1 core | 224 files → 186 proposals | 5 min 44 s (1.5 s/file) | 96% | 1.5 GB | — |
+| `extract_plots.py digitize` | CPU | 224 files → 164 digitized, 562 series | 34 s | 63% | 0.55 GB | — |
+| `chunk.py semantic --plots` | CPU | 5 papers → 169 chunks, 1155 boundaries | 3 min 4 s | 31% | 1.1 GB | — |
+| `chunk.py sentence --digitized-dir` | CPU | 5 papers + 224 plots → 334 chunks | 8 s | 29% | 0.2 GB | — |
+| `retrieve.py --retriever dense` (paired) | CPU | 20 questions × 169 chunks | 2 min 27 s | 18% | 0.95 GB | — |
+| `retrieve.py --retriever dense` (plotvalues) | CPU | 20 questions × 334 chunks | 2 min 57 s | 32% | 0.95 GB | — |
+| `generate.py --model qwen3.8:27b --solver --think off` | 1 H100 | 20 questions | 3 min 46 s (11 s/question) | — | 16 GB¹ | 20.2 GiB peak, 90% busy, ~463 W |
+| `generate.py --model Almawave/Velvet:14b --solver`³ | 1 H100 | 20 questions | 6 min 37 s (20 s/question) | — | 10 GB | 14.7 GiB peak, 82% busy, ~441 W |
+| `generate.py --model Almawave/Velvet:14b` (paired)³ | 1 H100 | 20 questions | 1 min 16 s (4 s/question) | — | 16 GB¹ | 14.7 GiB peak, 77% busy, ~414 W |
+
+¹ SLURM peak resident memory of the whole job, Ollama server included: it
+reaches the 16 GB allocation.
+² Measured again on 10 Dec 2026 with the current parser: two requests per paper,
+3 s apart as arXiv asks, so about 6 s per paper whatever the machine.
+³ 10 Dec 2026, on the passages of the current chain. Velvet is slower than
+Qwen3.8 27B (3.5 min) on the plot questions because 14 of its 20 plans fail
+validation after 3 attempts.
+Its answers: [Plot QA results](docs/plot_extractor/qa_results.md#current-chain-10-dec-2026-parser-fixes-symbols-and-velvet).
+
+- CPU steps use one core and at most 1.5 GB, so more CPUs do not make them
+  faster. Semantic chunking and dense retrieval spend most of their wall time
+  waiting, not computing (CPU busy 18–32%), largely loading the libraries and
+  the MiniLM encoder.
+- `--think on` and bigger models cost more: with Qwen3.8 27B and reasoning on,
+  the same 20 questions take 6.5 min; `mistral-medium-3.5:128b` takes 14.6 min
+  on 2 H100 ([Plot QA results](docs/plot_extractor/qa_results.md#larger-models)).
+- Not measured: `digitization-review`, `calibration-review`, `compute.py`,
+  `review.py`, `recover`, `benchmark`.
 
 ## Run directories and naming
 
@@ -457,15 +533,15 @@ compute_<evalset>_<plans>[_<variant>]
 
 | Field | Values |
 |---|---|
-| corpus | `fastcalo` |
+| corpus | `fastcalo`, `higgs30` (= `arxiv_ids_higgs30.txt`) |
 | chunker | `word`, `sentence`, `semantic`; suffixes: `nobm` = `--exclude-backmatter`, `fd100` = `--cut-policy first_drop --min-words 100`, `plotcards` = `--digitized-dir` |
 | retriever | `tfidf`, `dense` (add the model if not MiniLM, e.g. `dense-e5`) |
 | sources | `explicit` = `--source-policy explicit_arxiv`, `allsrc` = `none` |
-| model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
-| evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl` |
+| model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `velvet14b` (= `Almawave/Velvet:14b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
+| evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `higgs` = `higgs_papers.jsonl` |
 | plans | where the executed plans come from: `expected` = the `expected_plan` annotations |
 | classifier | `vision` (Gemma) or `text` |
-| variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default), `thinkon`/`thinkoff` = `--think on`/`off`, `mixedplots` = calibration (and runs built on it) where a plot classified `mixed` with role `plot` is calibrated as a plot instead of a class conflict, `axistitles` = calibration and digitization that read axis titles from the PDF, skip assets whose non-plot class the PDF confirms, and treat a zero LaTeX trim as no crop, `timing` = an existing configuration run again only to measure time and resources (`gpu.csv` for GPU jobs, `/usr/bin/time -v` in the SLURM log for CPU jobs) |
+| variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default), `thinkon`/`thinkoff` = `--think on`/`off`, `mixedplots` = calibration (and runs built on it) where a plot classified `mixed` with role `plot` is calibrated as a plot instead of a class conflict, `axistitles` = calibration and digitization that read axis titles from the PDF, skip assets whose non-plot class the PDF confirms, and treat a zero LaTeX trim as no crop, `symbols` = a parse run (and the runs built on it) whose text keeps TeX symbols as Unicode, with plot cards that note axes their titles do not tell apart and a planner that reads the text passages, `parserfix` = a parse run (and the runs built on it) with front matter, a `References` section at the bibliography, headings with nested braces, macros and footnotes, and comment-only lines dropped inside display equations, `timing` = an existing configuration run again only to measure time and resources (`gpu.csv` for GPU jobs, `/usr/bin/time -v` in the SLURM log for CPU jobs) |
 
 Retries append `_retry<N>`.
 
@@ -562,7 +638,12 @@ fake Ollama cover every step from parsing to the review summary.
 | Model | Role | License |
 |---|---|---|
 | `qwen3:4b-instruct`, `qwen3:0.6b` (Qwen) | answer generation | Apache 2.0 |
+| `qwen3.8:27b` (Qwen) | answer generation, solver | Apache 2.0 |
 | `mistral:7b` (Mistral AI) | answer generation | Apache 2.0 |
+| `mistral-medium-3.5:128b` (Mistral AI) | answer generation, solver | Modified MIT License: commercial use allowed, except for companies above a revenue threshold |
+| `gemma3:4b` (Google) | figure classification | Gemma Terms of Use: the Prohibited Use Policy must be passed on to every downstream user |
+| `gemma4:31b` (Google) | figure classification | Apache 2.0 |
+| `Almawave/Velvet:14b` (Almawave) | answer generation, solver | Apache 2.0 |
 | `sentence-transformers/all-MiniLM-L6-v2` | semantic chunking, dense retrieval | Apache 2.0 |
 | `intfloat/e5-small-v2` (optional) | dense retrieval | MIT |
 
@@ -592,7 +673,7 @@ DIGITIZED=outputs/plots_fastcalo_auto_v1
 
 python scripts/extract_plots.py inventory --parsed-dir $PARSED --output-dir $INVENTORY
 sbatch scripts/run_ollama.slurm scripts/extract_plots.py classify \
-  --classifier vision --model gemma3:4b --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CLASSIFIED
+  --classifier vision --model gemma4:31b --think off --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CLASSIFIED
 # when the classification job has finished:
 python scripts/extract_plots.py calibrate \
   --classified-dir $CLASSIFIED --inventory-dir $INVENTORY --parsed-dir $PARSED --output-dir $CALIBRATED

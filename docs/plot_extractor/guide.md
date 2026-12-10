@@ -45,7 +45,7 @@ papers: 58 figures, 224 asset references, 217 distinct files, all resolved.
 
 ```bash
 sbatch scripts/run_ollama.slurm scripts/extract_plots.py classify \
-  --classifier vision --model gemma3:4b --describe-skipped \
+  --classifier vision --model gemma4:31b --think off --describe-skipped \
   --inventory-dir outputs/figures_fastcalo_inventory_v1 \
   --parsed-dir outputs/parsed_fastcalo \
   --output-dir outputs/figures_fastcalo_classified_vision_v1
@@ -105,7 +105,10 @@ coordinates to physical values. It is fully automatic; `--figure-ids` and
    title: the PDF text beside the axis that is neither a tick label nor a
    multiplier (e.g. `Jet p T [GeV]`). The title follows the data into each
    series (`axis_titles`) and the plot chunk ("X titled ... in GeV"); a title
-   drawn as outlines has no PDF text and stays empty.
+   drawn as outlines has no PDF text and stays empty. A printed title does
+   not always say what the axis is: when two axes share one ("Cell ID") or
+   one has none, the plot chunk says that the paper text has to tell which
+   quantity each axis measures.
 4. **Colour bar.** 2D maps also need a calibrated colour bar (the Z axis).
 5. **OCR fallback.** When the PDF has no usable text (raster images, labels
    drawn as outlines), RapidOCR reads the labels; OCR proposals need the same

@@ -59,6 +59,9 @@ EXCLUDED_HEADINGS = {
     "reference",
     "reference list",
     "literature cited",
+    # Author lists appended to ATLAS and CMS papers.
+    "the atlas collaboration",
+    "the cms collaboration",
 }
 # Unexpanded bibliography commands left at the end of the last section by the parser.
 TRAILING_MARKER = re.compile(r"(?<!\S)(?:refs|biblio\s+spphys)\s*$")
@@ -634,6 +637,7 @@ def plot_chunks(directory: Path | None, papers: list[dict[str, Any]]) -> tuple[l
     question about them finds them instead of a wrong plot that has values.
     """
     from kamiknows.compute.sources.plots import DATA_FILE
+    from kamiknows.parsing import simple_macros, strip_latex_comments
     from kamiknows.plot_extractor.classification import reference_contexts
 
     if directory is None:
@@ -671,6 +675,7 @@ def plot_chunks(directory: Path | None, papers: list[dict[str, Any]]) -> tuple[l
 
     discussions: dict[str, str] = {}
     layouts: dict[str, dict[str, str]] = {}
+    macros: dict[str, dict[str, str]] = defaultdict(dict)
     chunks = []
     order = {p["paper_id"]: i for i, p in enumerate(papers)}
     for asset_id, (record, figure) in sorted(
@@ -685,12 +690,14 @@ def plot_chunks(directory: Path | None, papers: list[dict[str, Any]]) -> tuple[l
                     raise ValueError("plot reference-context source hash mismatch")
                 inputs["plot_context_" + record["paper_id"]] = flat_path
                 flat_tex = flat_path.read_text()
+                macros[record["paper_id"]] = simple_macros(strip_latex_comments(flat_tex))
                 labels = [*figure.get("latex_labels", []), *([figure["latex_label"]] if figure.get("latex_label") else [])]
-                window = " ".join(c["window"] for c in reference_contexts(flat_tex, labels)[:2])
+                window = " ".join(c["window"] for c in reference_contexts(
+                    flat_tex, labels, macros=macros[record["paper_id"]])[:2])
                 discussions[figure_id] = " ".join(window.split()[:100])
                 layouts[figure_id] = _figure_layout(figure, flat_tex)
         chunks.append(_plot_chunk(record, figure, by_paper[record["paper_id"]], discussions[figure_id],
-                                  layouts[figure_id], data_sha))
+                                  layouts[figure_id], data_sha, macros[record["paper_id"]]))
     # Every panel of a multi-panel figure links all its panels, so a planner that
     # retrieved one panel can use the one the question means (caption and layout tell which).
     panels = defaultdict(list)
@@ -706,9 +713,10 @@ def plot_chunks(directory: Path | None, papers: list[dict[str, Any]]) -> tuple[l
 
 
 def _plot_chunk(record: dict, figure: dict, paper: dict, discussion: str,
-                layout: dict[str, str], data_sha: str) -> dict:
+                layout: dict[str, str], data_sha: str, macros: dict[str, str]) -> dict:
     """The chunk of one plotted image; lines marked False are shown but not ranked on."""
     from kamiknows.compute.sources.plots import record_entries
+    from kamiknows.parsing import clean_latex_text
 
     asset_id = record["provenance"]["asset_id"]
     assets = figure["source_assets"]
@@ -716,7 +724,9 @@ def _plot_chunk(record: dict, figure: dict, paper: dict, discussion: str,
     figure_name = _figure_name(record["figure_id"])
     position = layout.get(asset_id)
     image = f"image {number} of {len(assets)}" if len(assets) > 1 else "single image"
-    caption = figure.get("caption") or "Uncaptioned figure"
+    # Cleaned again from the source, so the caption follows the current text cleaning (symbols, macros).
+    caption = (clean_latex_text(figure["caption_raw"], macros) if figure.get("caption_raw")
+               else figure.get("caption")) or "Uncaptioned figure"
     lines: list[tuple[str, bool]] = [(f"Plot: {figure_name} of arXiv:{paper['arxiv_id']}, {image}.", True)]
     if position:
         lines.append((f"Panel position: {position}.", False))
@@ -737,7 +747,9 @@ def _plot_chunk(record: dict, figure: dict, paper: dict, discussion: str,
     labels = {handle: f"{label} {i}" if repeated[label] > 1 else label
               for i, (handle, label) in enumerate(labels.items(), 1)}
     if usable:
-        lines += [(text, True) for text in _data_lines(entries, raw_series, labels)]
+        data_lines, axis_notes = _data_lines(entries, raw_series, labels)
+        # Notes on what the axes are help the model; repeated across plots they would only blur ranking.
+        lines += [(text, text not in axis_notes) for text in data_lines]
     else:
         lines.append((f"Data status: {entries[0].reason}; numerical questions about this plot cannot be "
                       "answered from extracted data.", True))
@@ -767,14 +779,41 @@ def _plot_chunk(record: dict, figure: dict, paper: dict, discussion: str,
     return chunk
 
 
-def _data_lines(entries: list, raw_series: dict[str, dict], labels: dict[str, str]) -> list[str]:
-    """Kind, axes and a few characteristic numbers of every series, computed with kamiknows.compute."""
+def _axis_identity_lines(series, info: dict, titles: dict[str, str]) -> list[str]:
+    """What the card can and cannot say about which physical quantity each domain axis is.
+
+    A printed title identifies an axis only if no other domain axis shares it; otherwise the
+    plot alone does not tell the axes apart and the paper text has to. A 2D grid also states
+    its size per axis, which the text often uses to describe the axes (e.g. "3 x 96 cells").
+    """
+    import numpy as np
+
+    domain = [name for name, axis in info["axes"].items() if axis["role"] == "domain"]
+    lines = []
+    if series.dim == 2:
+        sizes = [len(np.unique(np.round(series.centers[:, series.domain_index(name)], 9))) for name in domain]
+        lines.append("Grid: " + " × ".join(f"{size} along {name.upper()}" for name, size in zip(domain, sizes)) + ".")
+    printed = [(titles.get(name) or "").strip() for name in domain]
+    if len(domain) > 1 and (not all(printed) or len(set(t.lower() for t in printed)) < len(printed)):
+        named = ", ".join(f'{name.upper()} "{title}"' if title else f"{name.upper()} untitled"
+                          for name, title in zip(domain, printed))
+        lines.append(f"The printed axis titles do not tell the axes apart ({named}): which quantity each axis "
+                     "measures is not stated by the plot and has to come from the paper text.")
+    return lines
+
+
+def _data_lines(entries: list, raw_series: dict[str, dict], labels: dict[str, str]) -> tuple[list[str], set[str]]:
+    """Kind, axes and a few characteristic numbers of every series, computed with kamiknows.compute.
+
+    Also returns the lines that note what the axes are (grid size, titles that do not tell axes apart).
+    """
     from kamiknows.compute import argextremum, describe
 
     fmt = lambda value: format(value, ".4g")
     kinds = sorted({PLOT_KINDS.get(raw_series[e.source["series_id"]].get("geometry"), "plot") for e in entries})
     lines = [f"Type: {', '.join(kinds)}; {len(entries)} series."]
     axes_lines: list[str] = []
+    axis_notes: set[str] = set()
     for entry in entries:
         label = labels[entry.handle]
         if entry.series is None:
@@ -791,6 +830,9 @@ def _data_lines(entries: list, raw_series: dict[str, dict], labels: dict[str, st
         )
         if f"Axes: {axes}." not in axes_lines:
             axes_lines.append(f"Axes: {axes}.")
+            notes = [line for line in _axis_identity_lines(series, info, titles) if line not in axes_lines]
+            axes_lines += notes
+            axis_notes.update(notes)
         elements = "cells" if series.dim == 2 else "bins" if series.has_support else "points"
         unit = lambda value: "" if str(value) in ("1", "unknown") else f" {value}"
         ranges = "; ".join(
@@ -804,7 +846,7 @@ def _data_lines(entries: list, raw_series: dict[str, dict], labels: dict[str, st
         hidden = f"; {below} more bins drawn below the plotted range (values not displayed)" if below else ""
         lines.append(f"- {label}: {series.size} {elements}; {ranges}; maximum "
                      f"{fmt(peaks[0].value.value)}{unit(peaks[0].value.unit)} at {where}{tied}{hidden}.")
-    return [lines[0], *axes_lines, *lines[1:], DISPLAYED_ONLY]
+    return [lines[0], *axes_lines, *lines[1:], DISPLAYED_ONLY], axis_notes
 
 
 def run_chunking(

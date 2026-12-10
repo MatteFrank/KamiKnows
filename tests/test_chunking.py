@@ -73,6 +73,18 @@ def test_filter_backmatter():
     assert [row["action"] for row in audit] == ["remove_trailing_marker", "exclude_section"]
 
 
+def test_filter_backmatter_drops_collaboration_author_lists():
+    kept, audit = chunking.filter_backmatter(
+        [
+            section("Physics text", "sec_001"),
+            {"section_id": "sec_002", "heading": "The CMS Collaboration", "text": "S. Chatrchyan, V. Khachatryan"},
+        ]
+    )
+    assert [s["section_id"] for s in kept] == ["sec_001"]
+    assert audit == [{"section_id": "sec_002", "heading": "The CMS Collaboration",
+                      "action": "exclude_section", "removed_words": 4}]
+
+
 def test_run_chunking(parsed_dir, tmp_path):
     summary = chunking.run_chunking(
         parsed_dir=parsed_dir,
@@ -149,6 +161,30 @@ def test_plot_chunk_axes_carry_printed_titles(tmp_path):
     run = _digitization_run(tmp_path, "d", [_plot_record(ASSET_A, series=[titled])])
     chunks, _ = chunking.plot_chunks(run, [PAPER])
     assert 'Axes: X titled "Jet p T [GeV]" in GeV (linear), Y in A.U. (log10).' in chunks[0]["text"]
+
+
+def test_axis_notes_are_shown_but_not_ranked(tmp_path, monkeypatch):
+    monkeypatch.setattr(chunking, "_axis_identity_lines", lambda series, info, titles: ["Grid: a note."])
+    run = _digitization_run(tmp_path, "d", [_plot_record(ASSET_A, series=[_curve("s", [0.1, 0.1, 0.9], 0.25)])])
+    chunk = chunking.plot_chunks(run, [PAPER])[0][0]
+    assert "Grid: a note." in chunk["text"] and "Grid: a note." not in chunk["retrieval_text"]
+
+
+def test_axis_identity_lines_flag_titles_that_do_not_tell_axes_apart():
+    import numpy as np
+    from types import SimpleNamespace
+
+    grid = np.array([(x, y) for x in range(96) for y in range(3)], dtype=float)
+    heatmap = SimpleNamespace(dim=2, centers=grid, domain_index=lambda name: "xy".index(name))
+    info = {"axes": {"x": {"role": "domain"}, "y": {"role": "domain"}, "z": {"role": "value"}}}
+    same = chunking._axis_identity_lines(heatmap, info, {"x": "Cell ID", "y": "cell id", "z": "Energy (MeV)"})
+    assert same[0] == "Grid: 96 along X × 3 along Y."
+    assert 'do not tell the axes apart (X "Cell ID", Y "cell id")' in same[1]
+    untitled = chunking._axis_identity_lines(heatmap, info, {"x": "η"})
+    assert '(X "η", Y untitled)' in untitled[1]
+    assert chunking._axis_identity_lines(heatmap, info, {"x": "η", "y": "φ"}) == ["Grid: 96 along X × 3 along Y."]
+    curve = SimpleNamespace(dim=1)
+    assert chunking._axis_identity_lines(curve, {"axes": {"x": {"role": "domain"}, "y": {"role": "value"}}}, {}) == []
 
 
 def test_plot_chunks_describe_each_image_and_link_its_data(tmp_path):

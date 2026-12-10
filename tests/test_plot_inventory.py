@@ -89,7 +89,7 @@ def test_formats_paths_metadata_and_hashes(inventory_run, tmp_path, reference, a
     summary, figures, panels = inventory(run, tmp_path)
     figure = figures[0]
     assert summary["resolved_references"] == 1 and panels == []
-    assert figure["caption"] == "A nested caption ."
+    assert figure["caption"] == "A nested caption."
     assert figure["caption_raw"] == r"A \textbf{nested {caption}}."
     assert figure["latex_label"] == "fig:one" and figure["section_id"] == "sec_001"
     assert figure["figure_type"] == "unknown" and figure["classification_confidence"] is None

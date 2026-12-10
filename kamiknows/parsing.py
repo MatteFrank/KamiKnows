@@ -18,12 +18,15 @@ import gzip
 import io
 import re
 import tarfile
+import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import requests
+from matplotlib import _mathtext_data
 
 from kamiknows.common import create_output_dir, write_json, write_jsonl, write_manifest
 
@@ -31,14 +34,50 @@ ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ARXIV_EPRINT_URL = "https://arxiv.org/e-print/{arxiv_id}"
 ATOM = {"atom": "http://www.w3.org/2005/Atom"}
 USER_AGENT = "KamiKnows/1.0"
+ARXIV_REQUEST_INTERVAL_SECONDS = 3.0  # arXiv asks automated clients for one request every 3 s
+ARXIV_RETRY_STATUSES = {429, 503}
+ARXIV_MAX_ATTEMPTS = 4
+_last_request = 0.0
 
 SECTION_LEVELS = {"section": 1, "subsection": 2, "subsubsection": 3}
 SECTION_RE = re.compile(r"\\(section|subsection|subsubsection)\*?\{([^{}]+)\}")
+SECTION_START_RE = re.compile(r"\\(section|subsection|subsubsection)\*?\s*\{")
+BIBLIOGRAPHY_RE = re.compile(
+    r"\\bibliography\{[^{}]*\}|\\printbibliography(?:\[[^\]]*\])?|\\begin\{thebibliography\}")
+TEXORPDFSTRING_RE = re.compile(r"\\texorpdfstring\{(?:[^{}]|\{[^{}]*\})*\}\{([^{}]*)\}")
+# \newcommand{\name}{...}, \newcommand\name{...}, \providecommand..., \def\name{...}; no arguments.
+MACRO_DEFINITION_RE = re.compile(
+    r"\\(?:(?:re)?newcommand|providecommand)\*?\s*(?:\{\s*\\([A-Za-z]+)\s*\}|\\([A-Za-z]+))\s*\{"
+    r"|\\def\s*\\([A-Za-z]+)\s*\{")
+MACRO_USE_RE = re.compile(r"\\([A-Za-z]+)(?![A-Za-z])(?:\{\})?")
 INPUT_RE = re.compile(r"\\(?:input|include)\{([^{}]+)\}")
+
+# Every TeX symbol name matplotlib's mathtext knows (Greek letters, operators, relations, arrows,
+# accents, ...) and its Unicode character. The module is private: test_parsing checks it.
+_TEX_UNICODE = {name: chr(code) for name, code in _mathtext_data.tex2uni.items()}
+TEX_SYMBOLS = {name: char for name, char in _TEX_UNICODE.items() if not unicodedata.combining(char)}
+# Accents are combining characters: the table's own (\hat, \bar, \vec, \c, ...) plus the text
+# accents TeX writes with a punctuation character (\'e, \"o, \^a, ...) and \u, \v, \r, \b.
+ACCENTS = {name: char for name, char in _TEX_UNICODE.items() if unicodedata.combining(char)} | {
+    "'": "\u0301", "`": "\u0300", "^": "\u0302", '"': "\u0308", "~": "\u0303", "=": "\u0304",
+    ".": "\u0307", "u": "\u0306", "v": "\u030c", "r": "\u030a", "b": "\u0331"}
+ACCENT_RE = re.compile(r"\\(['`^\"~=.]|[A-Za-z]+(?![A-Za-z]))\s*(?:\{([^{}]*)\}|([^\s{}\\]))")
+# Function names TeX typesets as words (\log, \exp, \max, ...): the name is the text.
+OPERATOR_NAMES = {
+    "arccos", "arcsin", "arctan", "arg", "cos", "cosh", "cot", "coth", "csc", "deg", "det", "dim",
+    "exp", "gcd", "hom", "inf", "ker", "lg", "lim", "liminf", "limsup", "ln", "log", "max", "min",
+    "Pr", "sec", "sin", "sinh", "sup", "tan", "tanh"}
+# Characters TeX escapes with a backslash; braces and $ are held aside until markup is removed.
+ESCAPED = {"{": "\ue000", "}": "\ue001", "$": "\ue002", "%": "%", "&": "&", "#": "#", "_": "_"}
+# A display equation never spans a blank line (LaTeX rejects a paragraph break inside one);
+# bodies are matched line by line so a false opening cannot swallow the rest of the document.
+DISPLAY_BODY = r"(?:[^\n]|\n(?![ \t]*\n))*?"
 EQUATION_RE = re.compile(
-    r"\\begin\{(?P<env>equation\*?|align\*?|gather\*?)\}(?P<env_body>.*?)\\end\{(?P=env)\}"
-    r"|\\\[(?P<bracket_body>.*?)\\\]"
-    r"|\$\$(?P<dollar_body>.*?)\$\$",
+    rf"\\begin\{{(?P<env>equation\*?|align\*?|gather\*?)\}}(?P<env_body>{DISPLAY_BODY})\\end\{{(?P=env)\}}"
+    # '\\[1mm]' is a line break with spacing, not the opening of '\[ ... \]'.
+    rf"|(?<!\\)\\\[(?P<bracket_body>{DISPLAY_BODY})\\\]"
+    # A $$ display holds no '$' and no blank line, so adjacent inline maths ($a$$b$) are not one.
+    r"|\$\$(?P<dollar_body>(?:[^$\n]|\n(?![ \t]*\n))*?)\$\$",
     re.S,
 )
 
@@ -78,8 +117,26 @@ def read_id_list(path: Path) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+def arxiv_get(url: str, **kwargs: Any) -> requests.Response:
+    """GET from arXiv at the rate it asks for.
+
+    A 429/503 is a transient rate limit, not a property of the paper, so it is
+    retried after Retry-After (or a growing wait) instead of failing the paper.
+    """
+    global _last_request
+    for attempt in range(1, ARXIV_MAX_ATTEMPTS + 1):
+        time.sleep(max(0.0, _last_request + ARXIV_REQUEST_INTERVAL_SECONDS - time.monotonic()))
+        _last_request = time.monotonic()
+        response = requests.get(url, **kwargs)
+        if response.status_code not in ARXIV_RETRY_STATUSES or attempt == ARXIV_MAX_ATTEMPTS:
+            return response
+        retry_after = response.headers.get("Retry-After", "")
+        time.sleep(float(retry_after) if retry_after.isdigit() else 10.0 * attempt)
+    raise AssertionError("unreachable")
+
+
 def fetch_metadata(arxiv_id: str, *, timeout_seconds: int) -> dict[str, Any]:
-    response = requests.get(
+    response = arxiv_get(
         ARXIV_API_URL, params={"id_list": arxiv_id, "max_results": 1}, timeout=timeout_seconds
     )
     response.raise_for_status()
@@ -110,7 +167,7 @@ def fetch_metadata(arxiv_id: str, *, timeout_seconds: int) -> dict[str, Any]:
 
 def download_source(arxiv_id: str, source_dir: Path, *, timeout_seconds: int) -> Path:
     """Download the e-print and return the directory that holds the .tex files."""
-    response = requests.get(
+    response = arxiv_get(
         ARXIV_EPRINT_URL.format(arxiv_id=arxiv_id),
         timeout=timeout_seconds,
         headers={"User-Agent": USER_AGENT},
@@ -170,17 +227,19 @@ def _safe_extract(archive: tarfile.TarFile, destination: Path) -> None:
 # LaTeX parsing
 
 def select_main_tex_file(source_dir: Path) -> Path | None:
-    """Prefer files with \\documentclass and \\begin{document}, then common names, then size."""
-    def score(path: Path) -> tuple[int, int, str]:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        value = path.stat().st_size
-        if "\\documentclass" in text:
-            value += 1_000_000
-        if "\\begin{document}" in text:
-            value += 500_000
-        if path.stem.lower() in {"main", "paper", "ms", "article"}:
-            value += 25_000
-        return value, len(text), str(path)
+    """Prefer files with \\documentclass and \\begin{document}, then common names, then size.
+
+    The size of a standalone document is measured with its \\input files inlined: a master
+    file that only inputs its chapters is small on disk but is the largest document.
+    """
+    def score(path: Path) -> tuple[bool, bool, int, str]:
+        # Commented-out preambles (e.g. ATLAS author lists) must not look like a main file.
+        text = strip_latex_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        standalone = "\\documentclass" in text
+        if standalone:
+            text = strip_latex_comments(flatten_latex_file(path, Path(source_dir)))
+        size = len(text) + (25_000 if path.stem.lower() in {"main", "paper", "ms", "article"} else 0)
+        return standalone, "\\begin{document}" in text, size, str(path)
 
     tex_files = [path for path in Path(source_dir).rglob("*.tex") if path.is_file()]
     return max(tex_files, key=score) if tex_files else None
@@ -214,27 +273,83 @@ def flatten_latex_file(main_tex: Path, root_dir: Path) -> str:
 
 
 def strip_latex_comments(text: str) -> str:
-    """Drop everything after an unescaped '%' on each line."""
-    return "\n".join(re.sub(r"(?<!\\)%.*", "", line) for line in text.splitlines())
+    """Drop everything after an unescaped '%' on each line.
+
+    A line holding only a comment is dropped whole: '%' also eats the end of line, so
+    in LaTeX it is no blank line (which would end a display equation for EQUATION_RE).
+    """
+    return "\n".join(re.sub(r"(?<!\\)%.*", "", line) for line in text.splitlines()
+                     if not re.match(r"[ \t]*(?<!\\)%", line))
 
 
-def clean_latex_text(text: str) -> str:
-    """Reduce LaTeX markup to plain text; citations/references become [REF]."""
+def _fraction_part(text: str) -> str:
+    return text if re.fullmatch(r"[\w.]*", text) else f"({text})"
+
+
+def _rewrite_fractions_and_roots(text: str) -> str:
+    """\\frac{a}{b} -> a/b and \\sqrt{x} -> √x, keeping the grouping of composite parts."""
+    for _ in range(200):  # each pass rewrites one command; nested ones come out on later passes
+        if match := re.search(r"\\[dt]?frac\s*\{", text):
+            numerator = braced(text, match.end())
+            rest = re.match(r"\s*\{", text[numerator[1]:]) if numerator else None
+            denominator = braced(text, numerator[1] + rest.end()) if rest else None
+            if not denominator:
+                text = text[:match.start()] + text[match.end() - 1:]
+                continue
+            replacement = f"{_fraction_part(numerator[0].strip())}/{_fraction_part(denominator[0].strip())}"
+            text = text[:match.start()] + replacement + text[denominator[1]:]
+        elif match := re.search(r"\\sqrt\s*(?:\[[^\]]*\])?\s*\{", text):
+            radicand = braced(text, match.end())
+            end = radicand[1] if radicand else match.end()
+            text = text[:match.start()] + "√" + _fraction_part((radicand[0] if radicand else "").strip()) + text[end:]
+        else:
+            break
+    return text
+
+
+def _accent(match: re.Match[str]) -> str:
+    if match.group(1) not in ACCENTS:
+        return match.group(0)
+    base = match.group(2) if match.group(2) is not None else match.group(3)
+    return unicodedata.normalize("NFC", base[:1] + ACCENTS[match.group(1)] + base[1:]) if base else ""
+
+
+def clean_latex_text(text: str, macros: dict[str, str] | None = None) -> str:
+    """Reduce LaTeX markup to plain text; citations/references become [REF].
+
+    Symbols become their Unicode characters (\\eta -> η, \\pm -> ±, \\to -> →, \\'e -> é),
+    fractions and roots stay readable, and the author's macros without arguments are expanded.
+    Any other command is dropped and its arguments kept as text.
+    """
+    for _ in range(3):  # a macro may use another macro
+        if not macros:
+            break
+        text = MACRO_USE_RE.sub(lambda m: f" {macros[m.group(1)]} " if m.group(1) in macros else m.group(0), text)
+    text = re.sub(r"\\([{}$%&#_])", lambda m: ESCAPED[m.group(1)], text)
     text = re.sub(r"\\begin\{document\}|\\end\{document\}", " ", text)
     text = re.sub(r"\\(title|author|date)\{[^{}]*\}", " ", text)
     text = re.sub(r"\\maketitle", " ", text)
     text = re.sub(r"\\label\{[^{}]*\}", " ", text)
-    text = re.sub(r"\\(?:cite|ref|eqref)\{[^{}]*\}", " [REF] ", text)
-    text = re.sub(r"\\(?:emph|textbf|textit|mathrm|mathbf)\{([^{}]*)\}", r"\1", text)
-    text = re.sub(r"\$(.*?)\$", r"\1", text)
+    text = re.sub(r"\\(?:cite[a-zA-Z]*|ref|eqref|autoref|cref|Cref)\*?(?:\[[^\]]*\])*\{[^{}]*\}", " [REF] ", text)
+    text = re.sub(r"\\\\(?:\[[^\]]*\])?|\\[,;: ]", " ", text)  # line breaks and spacing
+    text = re.sub(r"\\!|\\[()]", "", text)  # negative space, inline-maths delimiters
+    text = _rewrite_fractions_and_roots(text)
+    text = re.sub(r"\\([A-Za-z]+)(?![A-Za-z])",
+                  lambda m: m.group(1) if m.group(1) in OPERATOR_NAMES else TEX_SYMBOLS.get(m.group(1), m.group(0)),
+                  text)
+    text = ACCENT_RE.sub(_accent, text)
+    text = re.sub(r"\$(.*?)\$", r"\1", text, flags=re.S)
     text = re.sub(r"\\begin\{[^{}]+\}|\\end\{[^{}]+\}", " ", text)
     text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
-    text = text.replace("~", " ")
-    text = re.sub(r"[{}]", " ", text)
+    # Sub- and superscripts keep their grouping: 10^{-4} -> 10^(-4), E_{\rm inc} -> E_inc.
+    text = re.sub(r"([_^])\{([^{}]*)\}", lambda m: m.group(1) + _fraction_part(m.group(2).strip()), text)
+    text = text.replace("~", " ").replace("---", "—").replace("--", "–").replace("``", "“").replace("''", "”")
+    text = re.sub(r"[{}]", "", text)  # braces only group in TeX
+    text = text.replace(ESCAPED["{"], "{").replace(ESCAPED["}"], "}").replace(ESCAPED["$"], "$")
     return re.sub(r"\s+", " ", text).strip()
 
 
-def extract_equations(text: str) -> tuple[str, list[dict[str, Any]]]:
+def extract_equations(text: str, macros: dict[str, str] | None = None) -> tuple[str, list[dict[str, Any]]]:
     """Replace display equations with [EQUATION_nnn] placeholders."""
     equations: list[dict[str, Any]] = []
 
@@ -247,16 +362,64 @@ def extract_equations(text: str) -> tuple[str, list[dict[str, Any]]]:
             "placeholder": f"[EQUATION_{number:03d}]",
             "section_id": None,
             "raw_latex": match.group(0).strip() or body.strip(),
-            "context_before": clean_latex_text(text[max(0, start - 300):start])[-300:],
-            "context_after": clean_latex_text(text[end:end + 300])[:300],
+            "context_before": clean_latex_text(text[max(0, start - 300):start], macros)[-300:],
+            "context_after": clean_latex_text(text[end:end + 300], macros)[:300],
         })
         return f" [EQUATION_{number:03d}] "
 
     return EQUATION_RE.sub(replace, text), equations
 
 
-def extract_sections(text: str) -> list[dict[str, Any]]:
+def braced(text: str, position: int) -> tuple[str, int] | None:
+    """Content of the brace group opening just before ``position``, and the index after it."""
+    depth, start = 1, position
+    while position < len(text) and depth:
+        depth += {"{": 1, "}": -1}.get(text[position], 0)
+        position += 1
+    return (text[start:position - 1], position) if depth == 0 else None
+
+
+def simple_macros(text: str) -> dict[str, str]:
+    """Macros defined without arguments, e.g. \\newcommand\\cf{\\textsc{CaloFlow}}.
+
+    Shortcuts for environments (\\begin, \\end) are left out: they are markup, not words.
+    """
+    macros = {}
+    for match in MACRO_DEFINITION_RE.finditer(text):
+        group = braced(text, match.end())
+        name = match.group(1) or match.group(2) or match.group(3)
+        if group and "\\begin" not in group[0] and "\\end" not in group[0]:
+            macros.setdefault(name, group[0])
+    return macros
+
+
+def clean_heading(heading: str, macros: dict[str, str]) -> str:
+    """Plain-text heading: the PDF string of \\texorpdfstring, macros expanded, no footnotes."""
+    while (match := re.search(r"\\footnote\s*\{", heading)) and (group := braced(heading, match.end())):
+        heading = heading[:match.start()] + heading[group[1]:]
+    return clean_latex_text(TEXORPDFSTRING_RE.sub(r"\1", heading), macros)
+
+
+def find_section_commands(text: str) -> list[tuple[str, str, int, int]]:
+    """(command, heading, start, end) of each sectioning command.
+
+    Headings are matched by brace depth because they often hold nested braces
+    (\\label{...}, \\texorpdfstring{...}{...}).
+    """
+    found = []
+    for match in SECTION_START_RE.finditer(text):
+        if group := braced(text, match.end()):
+            found.append((match.group(1), group[0], match.start(), group[1]))
+    # The bibliography opens back matter (references, collaboration author lists) even without
+    # its own heading, so it starts a "References" section that --exclude-backmatter drops.
+    for match in BIBLIOGRAPHY_RE.finditer(text):
+        found.append(("section", "References", match.start(), match.end()))
+    return sorted(found, key=lambda command: command[2])
+
+
+def extract_sections(text: str, macros: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """Split the document body at \\section, \\subsection and \\subsubsection."""
+    macros = simple_macros(text) if macros is None else macros
     begin = text.find("\\begin{document}")
     if begin != -1:
         text = text[begin + len("\\begin{document}"):]
@@ -264,26 +427,33 @@ def extract_sections(text: str) -> list[dict[str, Any]]:
     if end != -1:
         text = text[:end]
 
-    matches = list(SECTION_RE.finditer(text))
+    matches = find_section_commands(text)
     if not matches:
-        plain = clean_latex_text(text)
+        plain = clean_latex_text(text, macros)
         return [{"section_id": "sec_001", "level": 1, "heading": "Full text", "text": plain}] if plain else []
     sections = []
-    for index, match in enumerate(matches, start=1):
-        next_start = matches[index].start() if index < len(matches) else len(text)
+    # Text before the first sectioning command: the abstract, or the whole body of a letter.
+    front = clean_latex_text(text[:matches[0][2]], macros)
+    if front:
+        sections.append({"section_id": "sec_001", "level": 1, "heading": "Front matter", "text": front})
+    for position, (command, heading, _, end) in enumerate(matches):
+        index = len(sections) + 1
+        next_start = matches[position + 1][2] if position + 1 < len(matches) else len(text)
         sections.append({
             "section_id": f"sec_{index:03d}",
-            "level": SECTION_LEVELS[match.group(1)],
-            "heading": clean_latex_text(match.group(2)) or f"Section {index}",
-            "text": clean_latex_text(text[match.end():next_start]),
+            "level": SECTION_LEVELS[command],
+            "heading": clean_heading(heading, macros) or f"Section {index}",
+            "text": clean_latex_text(text[end:next_start], macros),
         })
     return sections
 
 
 def parse_latex(flat_tex: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Return sections, equations (linked to their section) and warnings."""
-    with_placeholders, equations = extract_equations(strip_latex_comments(flat_tex))
-    sections = extract_sections(with_placeholders)
+    text = strip_latex_comments(flat_tex)
+    macros = simple_macros(text)
+    with_placeholders, equations = extract_equations(text, macros)
+    sections = extract_sections(with_placeholders, macros)
     for equation in equations:
         placeholder = equation.pop("placeholder")
         equation["section_id"] = next(
