@@ -559,7 +559,7 @@ compute_<evalset>_<plans>[_<variant>]
 | chunker | `word`, `sentence`, `semantic`; suffixes: `nobm` = `--exclude-backmatter`, `fd100` = `--cut-policy first_drop --min-words 100`, `plotcards` = `--digitized-dir` |
 | retriever | `tfidf`, `dense` (add the model if not MiniLM, e.g. `dense-e5`) |
 | sources | `explicit` = `--source-policy explicit_arxiv`, `allsrc` = `none` |
-| model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `velvet14b` (= `Almawave/Velvet:14b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
+| model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `qwen4-35b` (= `qwen4:35b-a3b-bf16`, 2 GPUs), `velvet14b` (= `Almawave/Velvet:14b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
 | evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `fastcalo23` = `fastcalo23_paired.jsonl`, `higgs` = `higgs_papers.jsonl` |
 | plans | where the executed plans come from: `expected` = the `expected_plan` annotations |
 | classifier | `vision` (Gemma) or `text` |
@@ -668,6 +668,7 @@ fake Ollama cover every step from parsing to the review summary.
 |---|---|---|
 | `qwen3:4b-instruct`, `qwen3:0.6b` (Qwen) | answer generation | Apache 2.0 |
 | `qwen3.8:27b` (Qwen) | answer generation, solver | Apache 2.0 |
+| `qwen4:35b-a3b-bf16` (Qwen) | answer generation, solver | Apache 2.0 |
 | `mistral:7b` (Mistral AI) | answer generation | Apache 2.0 |
 | `mistral-medium-3.5:128b` (Mistral AI) | answer generation, solver | Modified MIT License: commercial use allowed, except for companies above a revenue threshold |
 | `gemma3:4b` (Google) | figure classification | Gemma Terms of Use: the Prohibited Use Policy must be passed on to every downstream user |
