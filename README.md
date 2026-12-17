@@ -14,7 +14,8 @@ be answered and cited by the same text-only models.
 
 The included examples use five fast-calorimeter simulation papers (GAN, WGAN
 and normalizing-flow generators), with one question set on paper text and one
-on plot values.
+on plot values. Two larger corpora, 23 fast-calorimeter papers and 30 Higgs
+papers, have their own question sets.
 
 **Slides:** [KamiKnows_pipeline.pdf](KamiKnows_pipeline.pdf) walks through the
 repository, the commands, the output files and the review workflow.
@@ -649,6 +650,11 @@ their arXiv id (`explicit`) and 28 do not (`implicit`); 197 are answerable and
 4 should be refused. Its first 20 questions are those of `fastcalo_paired.jsonl`.
 Types: 126 `method`, 63 `fact_lookup`, 6 `comparison`, 4 `no_answer`,
 2 `source_lookup`.
+
+`data/questions/higgs_papers.jsonl` (run tag `higgs`) has 330 questions on the
+30 papers of `data/input/arxiv_ids_higgs30.txt`: 90 `multiple_choice`,
+90 `open_ended` and 150 `short_answer`; 270 are answerable and 60 short-answer
+questions should be refused.
 
 The reference answers are drafts, not yet validated by an expert. Current
 results on the plot questions are in [Plot QA results](docs/plot_extractor/qa_results.md).
