@@ -740,7 +740,7 @@ text). Manual review of the digitized values is pending.
 
 - [Plot extraction guide](docs/plot_extractor/guide.md): how each step works, outputs, limits, code.
 - [Slides](docs/plot_extractor/KamiKnows_plot_extraction.pdf): the same chain step by step, with examples.
-- [Plot QA results](docs/plot_extractor/qa_results.md): the plot questions and how Qwen and Mistral answer them.
+- [Plot QA results](docs/plot_extractor/qa_results.md): the plot questions and how the models answer them.
 
 ## Compute
 
