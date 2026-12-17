@@ -59,6 +59,7 @@ kamiknows/            library, one module per step
   retrieval.py        TF-IDF and dense retrieval, source constraints, hit@k / MRR
   generation.py       prompts, Ollama client, citation validation
   review.py           manual review sheet
+  chat.py             interactive chat (retrieval + generation per typed question)
   embeddings.py       sentence-transformers encoder (shared by chunking and retrieval)
   common.py           JSON I/O and run manifests (shared by all steps)
   plot_extractor/     plot extraction: inventory, classification, calibration, digitization
@@ -88,7 +89,16 @@ Run every command from the repository root.
 conda create -n kamiknows python=3.11
 conda activate kamiknows
 pip install -r requirements.txt        # on GPU nodes, install the matching torch build first
+conda install -c conda-forge ghostscript   # converts EPS/PS figures to PDF for plot extraction
 ```
+
+**Ghostscript.** Plot extraction converts EPS and PS figures (common in papers
+before about 2015) to PDF with the `gs` executable, then classifies, calibrates
+and digitizes that PDF like any other. Install it in the
+conda environment rather than relying on a system copy: the GPU nodes have
+none, and `sbatch` passes the `PATH` of the active environment to the job, so
+activate `kamiknows` before submitting. Without it every EPS/PS asset is recorded
+as an error ("Ghostscript (gs) not found").
 
 **Embedding model.** Models are loaded from the local Hugging Face cache only
 (nothing is downloaded during a run). Download MiniLM once:
@@ -421,6 +431,16 @@ use another one in both `OLLAMA_HOST` and `--base-url`. The chat prints the
 first 240 characters of each passage; `--show-passages` prints them in full
 (the model always receives the full text).
 
+**Plot numbers in the chat (`--solver`, `--think`).** On a chunk run built with
+`--digitized-dir`, `--solver` works as in [Step 4](#step-4-generate): a
+question whose passages include plot chunks is first planned and computed on
+the digitized data, and the computed passage joins the passages the answer may
+cite. Each turn prints the solver status, the plan and the computed numbers
+with the expression that produced them; `turns.jsonl` keeps the full solver
+record. Without `--solver` the model sees only the plot cards (axes, units,
+ranges, maxima), so it cannot give values that are not on a card. `--think`
+is the same option as in `generate.py`.
+
 ## Running on SLURM
 
 Generation needs a GPU and an Ollama server. `scripts/run_ollama.slurm` runs
@@ -535,12 +555,12 @@ compute_<evalset>_<plans>[_<variant>]
 
 | Field | Values |
 |---|---|
-| corpus | `fastcalo`, `higgs30` (= `arxiv_ids_higgs30.txt`) |
+| corpus | `fastcalo`, `fastcalo23` (= `arxiv_ids_fastcalo23.txt`), `higgs30` (= `arxiv_ids_higgs30.txt`) |
 | chunker | `word`, `sentence`, `semantic`; suffixes: `nobm` = `--exclude-backmatter`, `fd100` = `--cut-policy first_drop --min-words 100`, `plotcards` = `--digitized-dir` |
 | retriever | `tfidf`, `dense` (add the model if not MiniLM, e.g. `dense-e5`) |
 | sources | `explicit` = `--source-policy explicit_arxiv`, `allsrc` = `none` |
 | model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `velvet14b` (= `Almawave/Velvet:14b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
-| evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `higgs` = `higgs_papers.jsonl` |
+| evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `fastcalo23` = `fastcalo23_paired.jsonl`, `higgs` = `higgs_papers.jsonl` |
 | plans | where the executed plans come from: `expected` = the `expected_plan` annotations |
 | classifier | `vision` (Gemma) or `text` |
 | variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default), `thinkon`/`thinkoff` = `--think on`/`off`, `mixedplots` = calibration (and runs built on it) where a plot classified `mixed` with role `plot` is calibrated as a plot instead of a class conflict, `axistitles` = calibration and digitization that read axis titles from the PDF, skip assets whose non-plot class the PDF confirms, and treat a zero LaTeX trim as no crop, `symbols` = a parse run (and the runs built on it) whose text keeps TeX symbols as Unicode, with plot cards that note axes their titles do not tell apart and a planner that reads the text passages, `parserfix` = a parse run (and the runs built on it) with front matter, a `References` section at the bibliography, headings with nested braces, macros and footnotes, and comment-only lines dropped inside display equations, `timing` = an existing configuration run again only to measure time and resources (`gpu.csv` for GPU jobs, `/usr/bin/time -v` in the SLURM log for CPU jobs) |
@@ -622,6 +642,13 @@ each, taken from the reference answers.
 | `comparison` | paired | 6 | approach, likelihood or representations across papers |
 | `no_answer` | paired | 4 | unsupported deployment dates or procedures |
 | `plot_data` | plots | 12 | peaks, ratios, axis scales and units, unavailable counts |
+
+`data/questions/fastcalo23_paired.jsonl` (run tag `fastcalo23`) has 201
+questions on the 23 papers of `data/input/arxiv_ids_fastcalo23.txt`: 173 name
+their arXiv id (`explicit`) and 28 do not (`implicit`); 197 are answerable and
+4 should be refused. Its first 20 questions are those of `fastcalo_paired.jsonl`.
+Types: 126 `method`, 63 `fact_lookup`, 6 `comparison`, 4 `no_answer`,
+2 `source_lookup`.
 
 The reference answers are drafts, not yet validated by an expert. Current
 results on the plot questions are in [Plot QA results](docs/plot_extractor/qa_results.md).
