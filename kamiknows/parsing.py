@@ -41,14 +41,45 @@ _last_request = 0.0
 
 SECTION_LEVELS = {"section": 1, "subsection": 2, "subsubsection": 3}
 SECTION_RE = re.compile(r"\\(section|subsection|subsubsection)\*?\{([^{}]+)\}")
-SECTION_START_RE = re.compile(r"\\(section|subsection|subsubsection)\*?\s*\{")
 BIBLIOGRAPHY_RE = re.compile(
     r"\\bibliography\{[^{}]*\}|\\printbibliography(?:\[[^\]]*\])?|\\begin\{thebibliography\}")
 TEXORPDFSTRING_RE = re.compile(r"\\texorpdfstring\{(?:[^{}]|\{[^{}]*\})*\}\{([^{}]*)\}")
 # \newcommand{\name}{...}, \newcommand\name{...}, \providecommand..., \def\name{...}; no arguments.
 MACRO_DEFINITION_RE = re.compile(
-    r"\\(?:(?:re)?newcommand|providecommand)\*?\s*(?:\{\s*\\([A-Za-z]+)\s*\}|\\([A-Za-z]+))\s*\{"
+    r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand)\*?\s*(?:\{\s*\\([A-Za-z]+)\s*\}|\\([A-Za-z]+))\s*\{"
     r"|\\def\s*\\([A-Za-z]+)\s*\{")
+# \let\gev=\GeV: an alias of a macro defined elsewhere.
+LET_RE = re.compile(r"\\let\s*\\([A-Za-z]+)\s*=?\s*\\([A-Za-z]+)(?![A-Za-z])")
+# The opening of any definition, with or without arguments, up to the brace of its body.
+DEFINITION_START_RE = re.compile(
+    r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand)\*?\s*(?:\{\s*\\[A-Za-z@]+\s*\}|\\[A-Za-z@]+)"
+    r"\s*(?:\[[^\]]*\]\s*){0,2}\{"
+    r"|\\[egx]?def\s*\\[A-Za-z@]+[^{\\\n]*\{")
+# A macro of one argument that only starts a section: \def\head#1{\section{#1}}.
+SECTION_MACRO_RE = re.compile(
+    r"(?:\\def\s*\\([A-Za-z]+)\s*#1"
+    r"|\\(?:re)?newcommand\*?\s*(?:\{\s*\\([A-Za-z]+)\s*\}|\\([A-Za-z]+))\s*\[1\])"
+    r"\s*\{\s*\\(section|subsection|subsubsection)\*?\s*\{\s*#1\s*\}\s*\}")
+# Header lines a document typesets nowhere in its text: version-control stamps, PDF metadata
+# and hyphenation exceptions.
+HEADER_NOISE_RE = re.compile(r"\\RCS\s*\$[^$\n]*\$|\\(?:hypersetup|hyphenation)\s*\{")
+# The class and packages a document (or a package) loads: \usepackage[opts]{a,b}.
+PACKAGE_RE = re.compile(r"\\(?:documentclass|usepackage|RequirePackage|LoadClass)\s*(?:\[[^\]]*\])?\s*\{([^{}]+)\}")
+# Spacing with a length: \hspace{-.08em}, \kern -0.1em (Ge\kern -0.1em V is "GeV": TeX
+# takes the space after a length as part of it), and \xspace, whose space before a word
+# macro expansion already adds.
+SPACING_RE = re.compile(
+    r"\\[hv]space\*?\s*\{[^{}]*\}|\\(?:kern|mkern|hskip|mskip)\s*-?\s*(?:\d+\.?\d*|\.\d+)\s*(?:em|ex|pt|mu|cm|mm|bp) ?"
+    r"|\\xspace(?![A-Za-z])")
+# Package bodies that do layout or TeX programming (\@startsection, \ifthenelse, \protect\old...)
+# rather than typeset words: packages redefine \section, \maketitle, \today with them.
+INTERNAL_RE = re.compile(
+    r"\\[A-Za-z]*@|\\(?:if[A-Za-z]*|fi|else|csname|expandafter|protect|relax|setlength|addtolength"
+    r"|setcounter|vskip|par|newpage|clearpage|thispagestyle|pagestyle|def|let|global)(?![A-Za-z])")
+# siunitx prefixes and units, used by unit macros such as \GeV{\text{G\electronvolt}}.
+SI_UNITS = {
+    "tera": "T", "giga": "G", "mega": "M", "kilo": "k", "milli": "m", "micro": "μ", "nano": "n",
+    "pico": "p", "femto": "f", "atto": "a", "electronvolt": "eV", "barn": "b", "tesla": "T"}
 MACRO_USE_RE = re.compile(r"\\([A-Za-z]+)(?![A-Za-z])(?:\{\})?")
 INPUT_RE = re.compile(r"\\(?:input|include)\{([^{}]+)\}")
 
@@ -314,6 +345,15 @@ def _accent(match: re.Match[str]) -> str:
     return unicodedata.normalize("NFC", base[:1] + ACCENTS[match.group(1)] + base[1:]) if base else ""
 
 
+def _symbol(match: re.Match[str]) -> str:
+    name = match.group(1)
+    if name in OPERATOR_NAMES:
+        return name
+    # upgreek's upright letters (\upgamma) are the Greek letters.
+    upright = TEX_SYMBOLS.get(name[2:]) if name.startswith("up") else None
+    return TEX_SYMBOLS.get(name) or SI_UNITS.get(name) or upright or match.group(0)
+
+
 def clean_latex_text(text: str, macros: dict[str, str] | None = None) -> str:
     """Reduce LaTeX markup to plain text; citations/references become [REF].
 
@@ -321,22 +361,30 @@ def clean_latex_text(text: str, macros: dict[str, str] | None = None) -> str:
     fractions and roots stay readable, and the author's macros without arguments are expanded.
     Any other command is dropped and its arguments kept as text.
     """
+    def expand(match: re.Match[str]) -> str:
+        # Spaces only where a word would run on: "125\GeV," is "125 GeV,", "G\electronvolt" is "GeV".
+        before = match.string[match.start() - 1:match.start()]
+        after = match.string[match.end():match.end() + 1]
+        return f"{'' if before.isalpha() else ' '}{macros[match.group(1)]}{' ' if after.isalnum() else ''}"
+
     for _ in range(3):  # a macro may use another macro
         if not macros:
             break
-        text = MACRO_USE_RE.sub(lambda m: f" {macros[m.group(1)]} " if m.group(1) in macros else m.group(0), text)
+        text = MACRO_USE_RE.sub(lambda m: expand(m) if m.group(1) in macros else m.group(0), text)
+    text = SPACING_RE.sub("", text)
+    # Text and roman commands change the font, not the spacing: G\text{eV} is "GeV", and a
+    # sub- or superscript keeps its grouping (fb^\text{$-$1} -> fb^(-1), p_\mathrm{T} -> p_T).
+    text = re.sub(r"\\(?:text|textrm|textup|mathrm|mbox|ensuremath)\s*\{", "{", text)
     text = re.sub(r"\\([{}$%&#_])", lambda m: ESCAPED[m.group(1)], text)
     text = re.sub(r"\\begin\{document\}|\\end\{document\}", " ", text)
     text = re.sub(r"\\(title|author|date)\{[^{}]*\}", " ", text)
     text = re.sub(r"\\maketitle", " ", text)
     text = re.sub(r"\\label\{[^{}]*\}", " ", text)
     text = re.sub(r"\\(?:cite[a-zA-Z]*|ref|eqref|autoref|cref|Cref)\*?(?:\[[^\]]*\])*\{[^{}]*\}", " [REF] ", text)
-    text = re.sub(r"\\\\(?:\[[^\]]*\])?|\\[,;: ]", " ", text)  # line breaks and spacing
+    text = re.sub(r"\\\\(?:\[[^\]]*\])?|\\[,;: \n]", " ", text)  # line breaks and spacing
     text = re.sub(r"\\!|\\[()]", "", text)  # negative space, inline-maths delimiters
     text = _rewrite_fractions_and_roots(text)
-    text = re.sub(r"\\([A-Za-z]+)(?![A-Za-z])",
-                  lambda m: m.group(1) if m.group(1) in OPERATOR_NAMES else TEX_SYMBOLS.get(m.group(1), m.group(0)),
-                  text)
+    text = re.sub(r"\\([A-Za-z]+)(?![A-Za-z])", _symbol, text)
     text = ACCENT_RE.sub(_accent, text)
     text = re.sub(r"\$(.*?)\$", r"\1", text, flags=re.S)
     text = re.sub(r"\\begin\{[^{}]+\}|\\end\{[^{}]+\}", " ", text)
@@ -383,14 +431,84 @@ def simple_macros(text: str) -> dict[str, str]:
     """Macros defined without arguments, e.g. \\newcommand\\cf{\\textsc{CaloFlow}}.
 
     Shortcuts for environments (\\begin, \\end) are left out: they are markup, not words.
+    A body that tests for maths mode keeps its text branch: unit macros of older
+    packages read \\def\\GeV{\\ifmmode ... \\else \\textrm{Ge\\kern -0.1em V}\\fi}.
     """
     macros = {}
     for match in MACRO_DEFINITION_RE.finditer(text):
         group = braced(text, match.end())
         name = match.group(1) or match.group(2) or match.group(3)
         if group and "\\begin" not in group[0] and "\\end" not in group[0]:
-            macros.setdefault(name, group[0])
+            body = re.sub(r"\\ifmmode(?![A-Za-z]).*?\\else(?![A-Za-z])(.*?)\\fi(?![A-Za-z])", r"\1", group[0], flags=re.S)
+            macros.setdefault(name, body)
+    for match in LET_RE.finditer(text):
+        if match.group(2) in macros:
+            macros.setdefault(match.group(1), macros[match.group(2)])
     return macros
+
+
+def package_macros(package_tex: str) -> dict[str, str]:
+    """Macros of the local packages that typeset words or symbols.
+
+    Packages also redefine LaTeX itself (\\section, \\maketitle, \\today) with internal
+    commands, and symbols through fonts the cleaner does not know (\\def\\eta{\\ensuremath{\\etaa}}):
+    those are left to clean_latex_text.
+    """
+    return {name: body for name, body in simple_macros(package_tex).items()
+            if name not in TEX_SYMBOLS and name not in ACCENTS and name not in OPERATOR_NAMES
+            and not INTERNAL_RE.search(body)}
+
+
+def local_packages(text: str, source_root: Path) -> tuple[str, list[str]]:
+    """Text and names of the class and packages the document loads from its own source.
+
+    Collaboration classes ship their units and particle names in local packages
+    (cms-tdr loads ptdr-definitions with \\GeV, \\fbinv, ...), which \\input does not reach.
+    A path prefix such as {\\ATLASLATEXPATH atlasdoc} or {latex/atlasdoc} names the same file.
+    """
+    files: dict[str, Path] = {}
+    for path in sorted(Path(source_root).rglob("*")):
+        if path.suffix in {".sty", ".cls"} and path.is_file():
+            files.setdefault(path.stem, path)
+    names: list[str] = []
+    texts: list[str] = []
+
+    def load(source: str) -> None:
+        for match in PACKAGE_RE.finditer(strip_latex_comments(source)):
+            for item in match.group(1).split(","):
+                name = re.sub(r"\\[A-Za-z@]+", "", item).strip().rsplit("/", 1)[-1]
+                if name in files and name not in names:
+                    names.append(name)
+                    package = files[name].read_text(encoding="utf-8", errors="ignore")
+                    texts.append(strip_latex_comments(package))
+                    load(package)
+
+    load(text)
+    return "\n".join(texts), names
+
+
+def strip_definitions(text: str) -> str:
+    """Remove macro definitions and header noise, which typeset no text where they stand.
+
+    Collaboration papers define macros after \\begin{document}; their bodies would
+    otherwise reach the text once next to their expansions.
+    """
+    for pattern in (DEFINITION_START_RE, HEADER_NOISE_RE):
+        pieces, position = [], 0
+        for match in pattern.finditer(text):
+            if match.start() < position:
+                continue
+            group = braced(text, match.end()) if match.group(0).endswith("{") else None
+            pieces.append(text[position:match.start()])
+            position = group[1] if group else match.end()
+        text = "".join(pieces) + text[position:]
+    return LET_RE.sub(" ", text)
+
+
+def section_macros(text: str) -> dict[str, str]:
+    """Macros of one argument whose body is only a sectioning command: name -> command."""
+    return {match.group(1) or match.group(2) or match.group(3): match.group(4)
+            for match in SECTION_MACRO_RE.finditer(text)}
 
 
 def clean_heading(heading: str, macros: dict[str, str]) -> str:
@@ -400,16 +518,20 @@ def clean_heading(heading: str, macros: dict[str, str]) -> str:
     return clean_latex_text(TEXORPDFSTRING_RE.sub(r"\1", heading), macros)
 
 
-def find_section_commands(text: str) -> list[tuple[str, str, int, int]]:
+def find_section_commands(text: str, aliases: dict[str, str] | None = None) -> list[tuple[str, str, int, int]]:
     """(command, heading, start, end) of each sectioning command.
 
     Headings are matched by brace depth because they often hold nested braces
-    (\\label{...}, \\texorpdfstring{...}{...}).
+    (\\label{...}, \\texorpdfstring{...}{...}). ``aliases`` maps the author's section
+    macros (see section_macros) to the command they stand for.
     """
+    aliases = aliases or {}
+    names = sorted({*SECTION_LEVELS, *aliases}, key=len, reverse=True)
+    start_re = re.compile(rf"\\({'|'.join(names)})(?![A-Za-z])\*?\s*\{{")
     found = []
-    for match in SECTION_START_RE.finditer(text):
+    for match in start_re.finditer(text):
         if group := braced(text, match.end()):
-            found.append((match.group(1), group[0], match.start(), group[1]))
+            found.append((aliases.get(match.group(1), match.group(1)), group[0], match.start(), group[1]))
     # The bibliography opens back matter (references, collaboration author lists) even without
     # its own heading, so it starts a "References" section that --exclude-backmatter drops.
     for match in BIBLIOGRAPHY_RE.finditer(text):
@@ -417,25 +539,50 @@ def find_section_commands(text: str) -> list[tuple[str, str, int, int]]:
     return sorted(found, key=lambda command: command[2])
 
 
-def extract_sections(text: str, macros: dict[str, str] | None = None) -> list[dict[str, Any]]:
-    """Split the document body at \\section, \\subsection and \\subsubsection."""
+def header_end(text: str, limit: int) -> int:
+    """End of the title block before ``limit``: \\maketitle, or the abstract when it follows it."""
+    head = text[:limit]
+    ends = []
+    if match := re.search(r"\\maketitle(?![A-Za-z])", head):
+        ends.append(match.end())
+    if match := re.search(r"\\end\{abstract\}", head):
+        ends.append(match.end())
+    elif (match := re.search(r"\\abstract\s*\{", head)) and (group := braced(head, match.end())):
+        ends.append(group[1])
+    return max(ends, default=0)
+
+
+def extract_sections(text: str, macros: dict[str, str] | None = None,
+                     aliases: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """Split the document body at \\section, \\subsection and \\subsubsection.
+
+    ``macros`` and ``aliases`` default to the definitions found in ``text``.
+    """
     macros = simple_macros(text) if macros is None else macros
+    aliases = section_macros(text) if aliases is None else aliases
     begin = text.find("\\begin{document}")
     if begin != -1:
         text = text[begin + len("\\begin{document}"):]
     end = text.find("\\end{document}")
     if end != -1:
         text = text[:end]
+    text = strip_definitions(text)
 
-    matches = find_section_commands(text)
+    matches = find_section_commands(text, aliases)
     if not matches:
         plain = clean_latex_text(text, macros)
         return [{"section_id": "sec_001", "level": 1, "heading": "Full text", "text": plain}] if plain else []
     sections = []
-    # Text before the first sectioning command: the abstract, or the whole body of a letter.
-    front = clean_latex_text(text[:matches[0][2]], macros)
-    if front:
-        sections.append({"section_id": "sec_001", "level": 1, "heading": "Front matter", "text": front})
+    # Text before the first sectioning command: the title block and abstract, then the
+    # body of a letter, which has no headings until its acknowledgements or references.
+    split = header_end(text, matches[0][2])
+    front = clean_latex_text(text[:split], macros)
+    body = clean_latex_text(text[split:matches[0][2]], macros)
+    if not front:  # no title block before the body: all of it is front matter, as without a split
+        front, body = body, ""
+    for heading, plain in (("Front matter", front), ("Main text", body)):
+        if plain:
+            sections.append({"section_id": f"sec_{len(sections) + 1:03d}", "level": 1, "heading": heading, "text": plain})
     for position, (command, heading, _, end) in enumerate(matches):
         index = len(sections) + 1
         next_start = matches[position + 1][2] if position + 1 < len(matches) else len(text)
@@ -448,12 +595,17 @@ def extract_sections(text: str, macros: dict[str, str] | None = None) -> list[di
     return sections
 
 
-def parse_latex(flat_tex: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Return sections, equations (linked to their section) and warnings."""
+def parse_latex(flat_tex: str, package_tex: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Return sections, equations (linked to their section) and warnings.
+
+    ``package_tex`` holds the local packages the document loads (see local_packages):
+    their macros are expanded too, and the document's own definitions win.
+    """
     text = strip_latex_comments(flat_tex)
-    macros = simple_macros(text)
-    with_placeholders, equations = extract_equations(text, macros)
-    sections = extract_sections(with_placeholders, macros)
+    macros = package_macros(package_tex) | simple_macros(text)
+    aliases = section_macros(text)
+    with_placeholders, equations = extract_equations(strip_definitions(text), macros)
+    sections = extract_sections(with_placeholders, macros, aliases)
     for equation in equations:
         placeholder = equation.pop("placeholder")
         equation["section_id"] = next(
@@ -487,7 +639,8 @@ def parse_paper(arxiv_id: str, paper_dir: Path, *, timeout_seconds: int) -> dict
             raise SourceError("no .tex file in the e-print")
         flat_tex = flatten_latex_file(main_tex, source_root)
         (paper_dir / "flat.tex").write_text(flat_tex, encoding="utf-8")
-        sections, equations, paper["warnings"] = parse_latex(flat_tex)
+        package_tex, paper["local_packages"] = local_packages(flat_tex, source_root)
+        sections, equations, paper["warnings"] = parse_latex(flat_tex, package_tex)
         if any(section["text"] for section in sections):
             paper["status"] = "partial" if paper["warnings"] else "success"
         else:

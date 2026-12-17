@@ -136,6 +136,7 @@ Plot questions (`fastcalo_plots_values.jsonl`, `--solver`, by inspection):
 | Mistral 7B | 5/20 (12 invalid plans) | 1 (+1 partial) | 1 | 2.0 min |
 | Qwen3.8 27B, `--think off` | 13/20 | 13 (+1 partial) | 2 | 3.5 min |
 | Velvet 14B (`Almawave/Velvet:14b`) | 0/20 (14 invalid plans, 1 backend error) | 0 | 2 | 6.6 min |
+| Qwen4 35B-A3B (`qwen4:35b-a3b-bf16`), `--think off` | 7/20 (10 declined) | 9 | 2 | 4.6 min, 2 H100 |
 
 - **Pair 2 and the axes.** 1705.02355 never names η or φ: the axes are
   described only in its companion paper, 1712.10321, which the figure-reference
@@ -155,6 +156,10 @@ Plot questions (`fastcalo_plots_values.jsonl`, `--solver`, by inspection):
   unit". One planner request ended in an Ollama HTTP 500 with no cause in the
   server log (in the run before, four did): a backend error, not answer
   quality.
+- **Qwen4 35B-A3B** (run on 17 Dec 2026, same passages) never gives a wrong
+  value, but declines 10 plans: pairs 7 and 8 because the blue and red
+  histograms have different bin counts (246 and 248), pair 2 because the axes
+  are titled Cell ID, not η.
 
 Text questions (`fastcalo_paired.jsonl`, semantic chunks, dense, top 5, no
 solver; answer statuses, correctness checked by inspection for Velvet only):

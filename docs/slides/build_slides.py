@@ -20,7 +20,7 @@ from deck import ACCENT, HERE, LEFT, MUTED, RIGHT, Deck, esc  # noqa: E402
 
 ROOT = HERE.parents[1]
 ASSETS = HERE / "assets"
-DATE = "10/12/2026"
+DATE = "17/12/2026"
 AUTHORS = "E. Apicella, F. Corchia, M. Franchini"
 
 # Plot questions (fastcalo_plots_values.jsonl, 18 answerable + 2 to refuse), by inspection; review pending.
@@ -48,6 +48,7 @@ LARGER_ROWS = [
     ["Qwen3.8 27B", "off", "14 / 20", "14 (+1 partial)", "2", "4.6 min, 1 H100"],
     ["Mistral Medium 3.5 128B", "off", "15 / 20", "14", "2", "14.6 min, 2 H100"],
     ["Velvet 14B (<code>Almawave/Velvet:14b</code>)*", "default", "0 / 20", "0", "2", "6.6 min, 1 H100"],
+    ["Qwen4 35B-A3B (<code>qwen4:35b-a3b-bf16</code>)*", "off", "7 / 20", "9", "2", "4.6 min, 2 H100"],
     ["Qwen3 4B (table above)", "default", "12 / 20", "7 (+1 partial)", "2", ""]]
 LARGER_HEADER = ["Model", "<code>--think</code>", "Solver result", "Correct of 18", "Refused of 2", "20 questions"]
 LARGER_WIDTHS = [0.32, 0.11, 0.13, 0.16, 0.12, 0.16]
@@ -55,15 +56,15 @@ LARGER_WIDTHS = [0.32, 0.11, 0.13, 0.16, 0.12, 0.16]
 
 def larger_models(deck: Deck) -> None:
     s = deck.slide("Larger models, same chain")
-    s.table((LEFT, 112, RIGHT, 270), LARGER_HEADER, LARGER_ROWS, LARGER_WIDTHS)
-    s.html((LEFT, 285, RIGHT, 470), """<ul class="small">
+    s.table((LEFT, 112, RIGHT, 295), LARGER_HEADER, LARGER_ROWS, LARGER_WIDTHS)
+    s.html((LEFT, 305, RIGHT, 470), """<ul class="small">
 <li>Same chunks, retrieval and solver; one change, the model. A 27B model doubles the correct answers of Qwen3 4B.</li>
 <li><code>--think on</code> asks a reasoning model to think before planning and answering: one more correct answer,
 40% more time. The reasoning is stored in <code>generation.thinking</code>.</li>
 <li>Every model refuses both count questions: the drawing cannot give the original number of events.</li>
 <li>* Velvet: on the current chain (10 Dec). 14 plans invalid after 3 attempts, 1 Ollama error;
 on the text questions it answers 8 of 16 (4 correct, 2 partial) and abstains with an empty answer elsewhere.
-On the same chain Qwen3.8 27B gets 13 (+1 partial).</li>
+On the same chain Qwen3.8 27B gets 13 (+1 partial). Qwen4 (17 Dec) never gives a wrong value but declines 10 plans.</li>
 <li>By inspection against the reference answers; expert review pending.</li></ul>""")
 
 
@@ -346,7 +347,8 @@ until curl -sf $OLLAMA_HOST/api/tags; do sleep 2; done
 python scripts/chat.py --dataset-dir outputs/chunks_... \\
   --model qwen3:4b-instruct""", size=8.6)
     s.html((590, 325, RIGHT, 470), '<p class="muted small">Run the two blocks separately; <code>exit</code> frees '
-           'the GPU. Each question is independent; turns are saved in <code>outputs/chat/</code>.</p>')
+           'the GPU. Each question is independent; turns are saved in <code>outputs/chat/</code>. '
+           '<code>--solver</code> and <code>--think</code> work as in <code>generate.py</code>.</p>')
 
     s = deck.slide("Time and resources")
     s.table((LEFT, 108, RIGHT, 372), ["Step", "Runs on", "fastcalo workload", "Wall time", "Peak RAM", "GPU"], [
