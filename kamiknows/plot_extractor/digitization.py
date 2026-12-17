@@ -16,6 +16,10 @@ from .assets import local_path
 MAX_BYTES = 32 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 MAX_POINTS = 100_000
+# Curves clipped at the frame end on its edge; rounding puts them a few hundredths of a point outside.
+EDGE_TOLERANCE = 0.5
+# Separately drawn pieces of one curve meet within this distance (source units).
+STITCH_GAP = 0.1
 BACKENDS = ("pymupdf", "raster")
 
 
@@ -143,7 +147,8 @@ class Calibration:
     def contains(self, point: tuple) -> bool:
         x, y = map(finite, point)
         l, t, r, b = self.roi
-        return l <= x <= r and t <= y <= b
+        e = EDGE_TOLERANCE
+        return l - e <= x <= r + e and t - e <= y <= b + e
 
     def convert(self, points: list) -> tuple[list, list]:
         if not points or len(points) > MAX_POINTS or any(not self.contains(p) for p in points):
@@ -224,6 +229,39 @@ def _polyline(path: dict) -> tuple[list, bool]:
     return points, sampled
 
 
+def _pieces(items: list) -> list[list]:
+    """Split a path where it jumps: its connected runs of line/Bezier items, in order."""
+    runs = []
+    for item in items:
+        if item[0] not in {"l", "c"}:
+            return [items]
+        if runs and math.dist(list(runs[-1][-1][-1]), list(item[1])) <= 1e-5:
+            runs[-1].append(item)
+        else:
+            runs.append([item])
+    return runs
+
+
+def _stitch(selected: list[dict]) -> list:
+    """Join separately drawn straight pieces, in the selected order, that meet end to end."""
+    line = []
+    for k, path in enumerate(selected):
+        points, sampled = _polyline(path)
+        if sampled:
+            raise ExtractionError("unsupported", "stitched pieces must be straight segments")
+        if not line:
+            line = [list(p) for p in points]
+            continue
+        if k == 1 and min(math.dist(line[-1], points[0]), math.dist(line[-1], points[-1])) > STITCH_GAP:
+            line.reverse()
+        if math.dist(line[-1], points[0]) > STITCH_GAP:
+            points = points[::-1]
+        if math.dist(line[-1], points[0]) > STITCH_GAP:
+            raise ExtractionError("needs_manual_review", "stitched pieces do not meet end to end")
+        line += [list(p) for p in points[1:]]
+    return line
+
+
 def _filled_outline(segments: list, max_drift: float) -> list:
     """Keep the way out of a filled histogram outline; the way back must be its horizontal baseline.
 
@@ -267,7 +305,8 @@ def step_profile(path: dict, calibration: Calibration, max_drift: float) -> tupl
     for a, b in segments:
         if b[0] - a[0] <= 1e-5:
             continue
-        if not (left <= a[0] <= right and left <= b[0] <= right):
+        e = EDGE_TOLERANCE
+        if not (left - e <= a[0] <= right + e and left - e <= b[0] <= right + e):
             raise ExtractionError("needs_manual_review", "horizontal step crosses ROI; no clipped interval inferred")
         if calibration.contains(a) and calibration.contains(b):
             visible.append([a, b])
@@ -312,6 +351,11 @@ def vector_series(paths: list[dict], calibration: Calibration) -> list[dict]:
             )
         used.update(indices)
         selected = [paths[i] for i in indices]
+        if "subpath" in spec:
+            pieces = _pieces(selected[0]["items"]) if len(selected) == 1 else []
+            if type(spec["subpath"]) is not int or not 0 <= spec["subpath"] < len(pieces):
+                raise ExtractionError("needs_manual_review", "invalid subpath selection")
+            selected = [{**selected[0], "items": pieces[spec["subpath"]]}]
         geometry = spec.get("geometry")
         if spec.get("stacked") or geometry not in {"line", "scatter", "histogram", "step_histogram", "band"}:
             raise ExtractionError("unsupported", "stacked/unknown geometry is unsupported")
@@ -342,14 +386,21 @@ def vector_series(paths: list[dict], calibration: Calibration) -> list[dict]:
                 "limitations": "Equal-height original bins may share a plateau; vertical baseline closures are not data. No zero or hidden bins recovered; steps drawn below the plot frame are listed in below_range_intervals without values.",
             }
         elif geometry == "line":
-            if len(selected) != 1:
+            if spec.get("stitched"):
+                points, sampled = _stitch(selected), False
+            elif len(selected) != 1:
                 raise ExtractionError("needs_manual_review", "one connected path per line series required")
-            points, sampled = _polyline(selected[0])
+            else:
+                points, sampled = _polyline(selected[0])
             result = series_record(spec, points, calibration, "rendered_curve_samples")
             result["sampling"] = {
                 "kind": "bezier_16_segments" if sampled else "rendered_polyline_vertices",
                 "original_measurement_points": False,
             }
+            if spec.get("stitched"):
+                result["sampling"]["kind"] = "stitched_polyline_vertices"
+                result["stitched_paths"] = len(selected)
+                result["parallel_copies_seen"] = spec.get("parallel_copies", 1)
         elif geometry == "scatter":
             boxes = [p["rect"] for p in selected]
             max_size = finite(spec.get("max_marker_size", 12))
@@ -460,6 +511,34 @@ def vector_series(paths: list[dict], calibration: Calibration) -> list[dict]:
     return results
 
 
+def panel_series(paths: list[dict], config: dict) -> tuple[list[dict], list[dict]]:
+    """Each panel is read with its own frame and axes; a panel is never mapped through a neighbour's axes.
+
+    Panels without axes or without selected curves are listed, not guessed.
+    """
+    results, skipped = [], []
+    for panel in config["panels_1d"]:
+        index = panel["panel_index"]
+        if not panel.get("series"):
+            skipped.append({"panel_index": index, "reason": "series_selection_required"})
+            continue
+        try:
+            found = vector_series(paths, Calibration(panel))
+        except ExtractionError as exc:
+            skipped.append({"panel_index": index, "reason": str(exc)})
+            continue
+        role = {key: panel[key] for key in ("panel_role", "y_title_text") if key in panel}
+        for s in found:
+            results.append({**s, "series_id": f"panel_{index}_{s['series_id']}", "panel_index": index, **role})
+    skipped += [
+        {"panel_index": p["panel_index"], "reason": "axes_not_calibrated"}
+        for p in config.get("uncalibrated_panels", [])
+    ]
+    if not results:
+        raise ExtractionError("needs_manual_review", "no panel has calibrated axes and selected curves")
+    return results, sorted(skipped, key=lambda s: s["panel_index"])
+
+
 def prepare_pdf_orientation(page: Any, orientation: str = "unrotated") -> None:
     """Normalize only in memory; preserve the displayed crop for rotated proposals."""
     import pymupdf
@@ -473,6 +552,49 @@ def prepare_pdf_orientation(page: Any, orientation: str = "unrotated") -> None:
         page.remove_rotation()
     else:
         page.set_rotation(0)
+
+
+def _axis_aligned_rect(quad: Any, tolerance: float = 0.05) -> Any:
+    """The Rect of a quad whose four corners are the corners of an upright rectangle, else None."""
+    import pymupdf
+
+    corners = [quad.ul, quad.ur, quad.ll, quad.lr]
+    xs = sorted(p.x for p in corners)
+    ys = sorted(p.y for p in corners)
+    if max(xs[1] - xs[0], xs[3] - xs[2], ys[1] - ys[0], ys[3] - ys[2]) > tolerance:
+        return None
+    # Each corner must be a different (left/right, top/bottom) combination.
+    sides = {(p.x - xs[0] > tolerance, p.y - ys[0] > tolerance) for p in corners}
+    if len(sides) != 4:
+        return None
+    return pymupdf.Rect(xs[0], ys[0], xs[3], ys[3])
+
+
+def drawings(page: Any) -> list[dict]:
+    """``page.get_drawings()`` with upright rectangles drawn as quads given as ``re`` items.
+
+    Ghostscript writes closed four-line PostScript paths (plot frames, boxes, cells) as
+    ``qu`` items; read as rectangles they are found like any other rectangle. Only items
+    change: the number and order of paths stay the same, so series keep their path indices.
+    """
+    paths = page.get_drawings()
+    for path in paths:
+        if any(item[0] == "qu" for item in path["items"]):
+            items = []
+            for item in path["items"]:
+                rect = _axis_aligned_rect(item[1]) if item[0] == "qu" else None
+                items.append(("re", rect, 1) if rect is not None else item)
+            path["items"] = items
+    return paths
+
+
+def _plain(value: Any) -> Any:
+    """Turn PyMuPDF geometry (Point, Rect, Quad of Points) into nested lists of numbers."""
+    if isinstance(value, (str, int, float)) or value is None:
+        return value
+    if hasattr(value, "__len__"):
+        return [_plain(v) for v in value]
+    return value
 
 
 def read_pdf(path: Path, calibration: Calibration, dpi: int) -> tuple[list, dict, bytes]:
@@ -490,22 +612,13 @@ def read_pdf(path: Path, calibration: Calibration, dpi: int) -> tuple[list, dict
         calibration.bounds(page.rect.width, page.rect.height, "pdf_points")
         if page.rect.width * page.rect.height * (dpi / 72) ** 2 > MAX_PIXELS:
             raise ExtractionError("unsupported", "PDF render exceeds pixel limit")
-        raw = page.get_drawings()
+        raw = drawings(page)
         if len(raw) > 20_000 or sum(len(p["items"]) for p in raw) > MAX_POINTS:
             raise ExtractionError("unsupported", "PDF vector complexity limit exceeded")
         paths = []
         for p in raw:
-            items = []
-            for item in p["items"]:
-                items.append(
-                    [
-                        item[0],
-                        *[
-                            list(v) if hasattr(v, "__len__") and not isinstance(v, str) else v
-                            for v in item[1:]
-                        ],
-                    ]
-                )
+            # A "qu" item holds a Quad, i.e. four Points: one level of list() is not enough.
+            items = [[item[0], *[_plain(v) for v in item[1:]]] for item in p["items"]]
             paths.append(
                 {
                     "items": items,
@@ -610,10 +723,8 @@ class Backend:
         # Retain geometry even if subsequent reconstruction abstains.
         (work_dir / "geometry.json").write_text(json.dumps(metadata), encoding="utf-8")
         if calibration.config.get("panels_1d"):
-            raise ExtractionError(
-                "needs_manual_review",
-                "per-panel 1D digitization is required; do not use the first panel mapping for the whole asset",
-            )
+            series, skipped = panel_series(paths, calibration.config)
+            return series, {**metadata, "panels_skipped": skipped}
         try:
             if calibration.config.get("histogram2d_panels"):
                 return histogram2d_series(path, calibration.config), metadata
@@ -647,7 +758,7 @@ def pdf_cell_geometry(page: Any, roi: list[float]) -> tuple[list[dict], dict]:
     l, t, r, b = roi
     area = (r - l) * (b - t)
     cells = []
-    for index, p in enumerate(page.get_drawings()):
+    for index, p in enumerate(drawings(page)):
         if p.get("fill") is None or len(p["items"]) != 1 or p["items"][0][0] != "re":
             continue
         box = list(p["items"][0][1])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import re
@@ -18,11 +19,15 @@ from kamiknows.common import (
     write_jsonl,
     write_manifest,
 )
-from .assets import local_path
+from .assets import asset_view, local_path
 from .digitization import (
+    EDGE_TOLERANCE,
+    STITCH_GAP,
     Axis,
     Calibration,
+    _pieces,
     _polyline,
+    drawings,
     inspect_representation,
     prepare_pdf_orientation,
     step_profile,
@@ -104,6 +109,13 @@ def _numeric_labels(words: list, paths: list[dict]) -> list[dict]:
         if i in used:
             continue
         text = w[4].replace("−", "-")
+        # Some PDFs (e.g. Mathematica) give the minus sign of a label as an unmapped
+        # glyph (U+FFFF or U+FFFD); the axis check below decides whether it is a minus.
+        unreadable_minus = text[:1] in {"\uffff", "\ufffd"} and bool(
+            re.fullmatch(r"\d+(?:\.\d+)?", text[1:])
+        )
+        if unreadable_minus:
+            text = "-" + text[1:]
         literal_power = re.fullmatch(r"10\^([-+]?\d{1,2})", text)
         if literal_power:
             text = "1e" + literal_power[1]
@@ -184,6 +196,7 @@ def _numeric_labels(words: list, paths: list[dict]) -> list[dict]:
                     "value": value,
                     "power10": exponent is not None or literal_power is not None,
                     "multiplier_prefix": multiplier_prefix,
+                    "minus_from_unreadable_glyph": unreadable_minus,
                     "text_segmentation": w[8] if len(w) > 8 else None,
                 }
             )
@@ -279,10 +292,23 @@ def _axis_words(page: Any) -> list:
     return words
 
 
-def _tick_lengths(paths: list[dict], roi: list[float], axis: str) -> dict[float, float]:
+def _tick_lengths(
+    paths: list[dict], roi: list[float], axis: str, relaxed: bool = False
+) -> dict[float, float]:
+    """Short black segments touching the axis side of the frame, by position.
+
+    ``relaxed`` is a second attempt for axes the strict rules leave without ticks: it
+    accepts ticks shorter than 1 pt, down to zero length (invisible ticks still mark
+    exact positions; tiny panels draw ticks of half a point), and a length limit set by
+    the longer side of the frame (a short ratio panel keeps the ticks of its main plot).
+    """
     l, t, r, b = roi
     lengths = {}
     tick_limit = max(10, min(40, ((r - l) + (b - t)) * 0.025))
+    minimum = 1.0
+    if relaxed:
+        tick_limit = max(tick_limit, min(40, max(r - l, b - t) * 0.04))
+        minimum = 0.0
     if axis == "z":
         tick_limit = max(tick_limit, (r - l) * 0.8)
     for path in paths:
@@ -295,7 +321,7 @@ def _tick_lengths(paths: list[dict], roi: list[float], axis: str) -> dict[float,
             if (
                 axis == "x"
                 and _near(a.x, z.x)
-                and 1 <= abs(a.y - z.y) <= tick_limit
+                and minimum <= abs(a.y - z.y) <= tick_limit
                 and (_near(a.y, b) or _near(z.y, b))
             ):
                 if l <= a.x <= r:
@@ -304,7 +330,7 @@ def _tick_lengths(paths: list[dict], roi: list[float], axis: str) -> dict[float,
             if (
                 axis in {"y", "z"}
                 and _near(a.y, z.y)
-                and 1 <= abs(a.x - z.x) <= tick_limit
+                and minimum <= abs(a.x - z.x) <= tick_limit
                 and (_near(a.x, r if axis == "z" else l) or _near(z.x, r if axis == "z" else l))
             ):
                 if t <= a.y <= b:
@@ -352,6 +378,25 @@ def _log_minor_tick_support(
     return matches if total >= 3 and matches / total >= 0.8 else 0
 
 
+def _power_of_ten(value: float) -> bool:
+    """1e-3, 0.1, 1, 10, 1e4: a positive value whose decimal logarithm is an integer."""
+    if value <= 0:
+        return False
+    exponent = math.log10(value)
+    return abs(exponent - round(exponent)) < 1e-9
+
+
+def _evenly_spaced(positions: list[float], anchors: list[dict]) -> bool:
+    """Ticks from one labelled position to the other are evenly spaced (True when fewer than 3)."""
+    low, high = sorted(a["position"] for a in anchors)
+    inner = sorted(p for p in positions if low - 0.5 <= p <= high + 0.5)
+    if len(inner) < 3:
+        return True
+    gaps = [b - a for a, b in zip(inner, inner[1:])]
+    middle = sorted(gaps)[len(gaps) // 2]
+    return all(abs(gap - middle) <= max(0.5, 0.05 * middle) for gap in gaps)
+
+
 def _axis_title(words: list, axis: str) -> str | None:
     """Axis title as printed in the PDF text (e.g. 'Jet p T [GeV]'), in reading order.
 
@@ -392,6 +437,24 @@ def _axis_title(words: list, axis: str) -> str | None:
 def infer_axis(
     paths: list[dict], words: list, roi: list[float], axis: str
 ) -> tuple[dict | None, dict]:
+    """Calibrate one axis; retry with relaxed tick rules only when no ticks could be matched.
+
+    An axis the strict rules calibrate is never changed by the retry.
+    """
+    config, details = _infer_axis(paths, words, roi, axis)
+    if config is not None or details.get("reason") != "fewer_than_three_unambiguous_ticks":
+        return config, details
+    retry, retry_details = _infer_axis(paths, words, roi, axis, relaxed=True)
+    if retry is not None:
+        retry_details["tick_detection"] = "relaxed"
+        return retry, retry_details
+    details["relaxed_retry_reason"] = retry_details.get("reason")
+    return config, details
+
+
+def _infer_axis(
+    paths: list[dict], words: list, roi: list[float], axis: str, relaxed: bool = False
+) -> tuple[dict | None, dict]:
     l, t, r, b = roi
     labels = _numeric_labels(words, paths)
     anchors = []
@@ -407,7 +470,7 @@ def infer_axis(
         )
     ]
     labels = [v for v in labels if v not in multipliers]
-    lengths = _tick_lengths(paths, roi, axis)
+    lengths = _tick_lengths(paths, roi, axis, relaxed)
     ticks = sorted(lengths)
     # Longer groups with enough labels distinguish major ticks from minor ticks.
     # All ticks remain available to the independent logarithmic-spacing check.
@@ -470,6 +533,13 @@ def infer_axis(
         all(a < b for a, b in zip(values, values[1:])) or all(a > b for a, b in zip(values, values[1:]))
     ):
         return None, {**details, "reason": "nonmonotone_or_duplicate_labels"}
+    if any(v.get("minus_from_unreadable_glyph") for v in evidence):
+        # Read as minus, the values must grow rightwards (x) or upwards (y, z): the reading
+        # with a plus sign would give a reversed axis, which plots rarely have.
+        upward = values[-1] > values[0] if axis == "x" else values[-1] < values[0]
+        if not upward:
+            return None, {**details, "reason": "unreadable_minus_glyph_reverses_axis"}
+        details["minus_from_unreadable_glyph"] = True
     interval = (l, r) if axis == "x" else (t, b)
     fits = []
     for scale in ["linear", "log10"]:
@@ -480,12 +550,30 @@ def infer_axis(
         except ValueError:
             continue
         if len(anchors) == 2:
-            if scale != "log10" or not any(v["power10"] for v in evidence):
+            # Two labels fit any scale, so the labels decide. Two powers of ten (10^-3 and
+            # 10^-1, 1 and 10) make a logarithmic axis. No power of ten, or a value <= 0
+            # (impossible on a log axis), makes a linear axis, unless the ticks between the
+            # labels are unevenly spaced. One power of ten and one other value: a 10^n label
+            # needs log-spaced minor ticks.
+            powers = [_power_of_ten(v) for v in values]
+            not_log = not any(powers) or min(values) <= 0
+            if scale == "linear":
+                if not not_log or not _evenly_spaced(list(lengths), anchors):
+                    continue
+                details["linear_scale_evidence"] = (
+                    "label_not_positive" if min(values) <= 0 else "two_labels_not_powers_of_ten"
+                )
+            elif all(powers):
+                details["log_scale_evidence"] = "two_power_of_ten_labels"
+            elif not_log:
                 continue
-            support = _log_minor_tick_support(paths, roi, axis, fit, anchors)
-            if not support:
-                continue
-            details["log_minor_tick_support"] = support
+            else:
+                if not any(v["power10"] for v in evidence):
+                    continue
+                support = _log_minor_tick_support(paths, roi, axis, fit, anchors)
+                if not support:
+                    continue
+                details["log_minor_tick_support"] = support
         fits.append((config, fit))
     if len(fits) != 1:
         return None, {
@@ -571,33 +659,185 @@ def _step_candidate(path: dict, calibration: Calibration) -> frozenset | None:
     return frozenset(tuple(round(v, 1) for v in a + b) for a, b in visible)
 
 
+PARALLEL_GAP = 2.0  # pt: a thick curve drawn as parallel thin copies
+
+
+def _path_kind(path: dict, calibration: Calibration) -> tuple[str | None, frozenset | None]:
+    """A step histogram with its visible steps, a connected line inside the frame, or neither."""
+    candidate = _step_candidate(path, calibration)
+    if candidate is not None:
+        return "step_histogram", candidate
+    if path.get("fill") is not None or path.get("closePath"):
+        return None, None
+    try:
+        points, _ = _polyline({"items": path["items"]})
+    except (ValueError, TypeError):
+        return None, None
+    if (
+        math.dist(points[0], points[-1]) < 1e-5
+        or max(p[0] for p in points) - min(p[0] for p in points)
+        < (calibration.roi[2] - calibration.roi[0]) * 0.25
+        or not all(calibration.contains(p) for p in points)
+    ):
+        return None, None
+    return "line", None
+
+
+def _on_frame(line: list, roi: tuple) -> bool:
+    """Every vertex and segment midpoint lies on the frame edge: an axis drawn in pieces, not data."""
+    l, t, r, b = roi
+    probes = line + [[(a[0] + c[0]) / 2, (a[1] + c[1]) / 2] for a, c in zip(line, line[1:])]
+    return all(
+        min(abs(x - l), abs(x - r)) <= EDGE_TOLERANCE or min(abs(y - t), abs(y - b)) <= EDGE_TOLERANCE
+        for x, y in probes
+    )
+
+
+def _y_at(line: list, x: float) -> float | None:
+    for a, b in zip(line, line[1:]):
+        if min(a[0], b[0]) <= x <= max(a[0], b[0]):
+            if abs(b[0] - a[0]) < 1e-9:
+                return (a[1] + b[1]) / 2
+            return a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0])
+    return None
+
+
+def _monotone(line: list) -> bool:
+    steps = [b[0] - a[0] for a, b in zip(line, line[1:])]
+    return all(d >= -1e-6 for d in steps) or all(d <= 1e-6 for d in steps)
+
+
+def _parallel(a: list, b: list) -> bool:
+    """Two x-monotone lines over the same x range, never further apart than PARALLEL_GAP."""
+    if not (_monotone(a) and _monotone(b)):
+        return False
+    lo = max(min(p[0] for p in a), min(p[0] for p in b))
+    hi = min(max(p[0] for p in a), max(p[0] for p in b))
+    widest = max(max(p[0] for p in s) - min(p[0] for p in s) for s in (a, b))
+    if hi - lo < 0.9 * widest:
+        return False
+    for k in range(21):
+        ya, yb = _y_at(a, lo + (hi - lo) * k / 20), _y_at(b, lo + (hi - lo) * k / 20)
+        if ya is None or yb is None or abs(ya - yb) > PARALLEL_GAP:
+            return False
+    return True
+
+
+def _stitched_lines(paths: list[dict], calibration: Calibration) -> list[tuple[list[int], int]]:
+    """Old PostScript draws one curve as many one- or two-segment paths.
+
+    Pieces of the same colour and width are joined where exactly two of them meet end to end; a junction
+    of three or more stops the join. A joined line must have three or more segments, span a quarter of
+    the frame, stay inside it, not close on itself and not run along the frame. A curve drawn thick as
+    parallel thin copies is kept once (the middle copy), with the number of copies.
+    """
+    l, t, r, b = calibration.roi
+    pieces, ends = {}, {}
+
+    def key(style: tuple, point: list) -> tuple:
+        return (style, round(point[0] / (STITCH_GAP / 2)), round(point[1] / (STITCH_GAP / 2)))
+
+    for i, path in enumerate(paths):
+        items = path["items"]
+        if (
+            not 1 <= len(items) <= 2
+            or path.get("fill") is not None
+            or path.get("closePath")
+            or any(item[0] != "l" for item in items)
+        ):
+            continue
+        box = path["rect"]
+        if box[2] < l or box[0] > r or box[3] < t or box[1] > b:
+            continue
+        try:
+            points, _ = _polyline({"items": items})
+        except (ValueError, TypeError):
+            continue
+        if math.dist(points[0], points[-1]) < 1e-5:
+            continue
+        style = (tuple(path.get("color") or ()), round(path.get("width") or 0, 2))
+        pieces[i] = (style, points)
+        for end in (points[0], points[-1]):
+            ends.setdefault(key(style, end), []).append(i)
+    chains, seen = [], set()
+    for i, (style, points) in pieces.items():
+        if i in seen:
+            continue
+        if len(ends[key(style, points[0])]) == 2:
+            if len(ends[key(style, points[-1])]) == 2:
+                continue  # inside a chain, or on a closed loop
+            points = points[::-1]
+        chain, line, current = [i], [list(p) for p in points], i
+        seen.add(i)
+        while True:
+            at = ends[key(style, line[-1])]
+            if len(at) != 2:
+                break
+            j = at[0] if at[1] == current else at[1]
+            if j in seen:
+                break
+            following = pieces[j][1]
+            if math.dist(following[-1], line[-1]) < math.dist(following[0], line[-1]):
+                following = following[::-1]
+            line += [list(p) for p in following[1:]]
+            chain.append(j)
+            seen.add(j)
+            current = j
+        if (
+            len(line) >= 4
+            and math.dist(line[0], line[-1]) > STITCH_GAP
+            and max(p[0] for p in line) - min(p[0] for p in line) >= (r - l) * 0.25
+            and all(calibration.contains(p) for p in line)
+            and not _on_frame(line, calibration.roi)
+        ):
+            chains.append((chain, style, line))
+    group = list(range(len(chains)))
+
+    def root(k: int) -> int:
+        while group[k] != k:
+            k = group[k]
+        return k
+
+    for m in range(len(chains)):
+        for n in range(m + 1, len(chains)):
+            if chains[m][1] == chains[n][1] and _parallel(chains[m][2], chains[n][2]):
+                group[root(n)] = root(m)
+    kept = []
+    for g in sorted({root(k) for k in range(len(chains))}):
+        members = sorted(
+            (k for k in range(len(chains)) if root(k) == g),
+            key=lambda k: sum(p[1] for p in chains[k][2]) / len(chains[k][2]),
+        )
+        kept.append((chains[members[len(members) // 2]][0], len(members)))
+    return kept
+
+
 def infer_series(paths: list[dict], calibration: Calibration) -> list[dict]:
     """Select data paths: step histograms (stroked, in pieces, or filled) and connected lines inside the frame.
 
-    A fill and its outline drawn with the same steps are one series; the outline is kept.
+    A fill and its outline drawn with the same steps are one series; the outline is kept. A curve drawn
+    in the same path as its legend sample keeps only its own piece; a curve drawn as many separate
+    segments is stitched back together.
     """
-    steps, series = {}, {}
+    steps, series, subpaths = {}, {}, {}
     for i, path in enumerate(paths):
         if len(path["items"]) < 3:
             continue
-        candidate = _step_candidate(path, calibration)
-        if candidate is not None:
+        kind, candidate = _path_kind(path, calibration)
+        if kind is None and path.get("fill") is None and not path.get("closePath"):
+            runs = _pieces(path["items"])
+            found = [
+                (j, *_path_kind({**path, "items": run}, calibration))
+                for j, run in enumerate(runs)
+                if len(run) >= 3
+            ]
+            found = [f for f in found if f[1] is not None]
+            if len(runs) > 1 and len(found) == 1:
+                subpaths[i], kind, candidate = found[0]
+        if kind == "step_histogram":
             steps[i] = candidate
-            continue
-        if path.get("fill") is not None or path.get("closePath"):
-            continue
-        try:
-            points, _ = _polyline({"items": path["items"]})
-        except (ValueError, TypeError):
-            continue
-        if (
-            math.dist(points[0], points[-1]) < 1e-5
-            or max(p[0] for p in points) - min(p[0] for p in points)
-            < (calibration.roi[2] - calibration.roi[0]) * 0.25
-            or not all(calibration.contains(p) for p in points)
-        ):
-            continue
-        series[i] = "line"
+        elif kind == "line":
+            series[i] = "line"
 
     def rank(i: int) -> tuple:
         return (paths[i].get("fill") is not None, i)
@@ -617,6 +857,21 @@ def infer_series(paths: list[dict], calibration: Calibration) -> list[dict]:
         }
         if series[i] == "step_histogram":
             spec["max_step_drift"] = STEP_DRIFT
+        if i in subpaths:
+            spec["subpath"] = subpaths[i]
+        selected.append(spec)
+    for chain, copies in _stitched_lines(paths, calibration):
+        spec = {
+            "series_id": f"stitched_{chain[0]}",
+            "label": None,
+            "geometry": "line",
+            "path_indices": chain,
+            "stitched": True,
+            "observable": "unreviewed_displayed_series",
+            "coordinate_definition": "displayed source geometry mapped through proposed axis ticks",
+        }
+        if copies > 1:
+            spec["parallel_copies"] = copies
         selected.append(spec)
     return selected
 
@@ -630,11 +885,104 @@ def _with_vector_series(path: Path, config: dict) -> dict:
     with pymupdf.open(path) as document:
         page = document[0]
         prepare_pdf_orientation(page, config.get("pdf_orientation", "display"))
-        series = infer_series(page.get_drawings(), Calibration(config))
+        series = infer_series(drawings(page), Calibration(config))
     if not series:
         return config
     native = {key: value for key, value in config.items() if key != "raster_extraction"}
     return {**native, "series": series, "digitization_readiness": "ready"}
+
+
+# Panels stacked over one x axis (a main plot over its ratio panel, or a column of a grid).
+SHARED_X_EDGE = 3.0  # pt: same left and right sides
+SHARED_X_GAP = 25.0  # pt: largest vertical gap between two stacked panels
+SHARED_X_TICK = 0.5  # pt: a labelled tick of the bottom panel found again on the panel above
+PANEL_ROLES = [
+    ("pull", r"\bpulls?\b"),
+    ("ratio", r"\bratio\b|/"),
+    ("significance", r"\bsignif|\bsig\b|σ"),
+]
+
+
+def _columns(rois: list) -> list[list[int]]:
+    """Indices of panels stacked in one column, top to bottom (``rois`` sorted top to bottom)."""
+    columns, seen = [], set()
+    for i in range(len(rois)):
+        if i in seen:
+            continue
+        column = [i]
+        for j in range(i + 1, len(rois)):
+            a, b = rois[column[-1]], rois[j]
+            if (
+                j not in seen
+                and abs(a[0] - b[0]) <= SHARED_X_EDGE
+                and abs(a[2] - b[2]) <= SHARED_X_EDGE
+                and -1 <= b[1] - a[3] <= SHARED_X_GAP
+            ):
+                column.append(j)
+        if len(column) > 1:
+            seen.update(column)
+            columns.append(column)
+    return columns
+
+
+def _y_title(words: list, roi: list) -> str:
+    """Non-numeric PDF text left of the frame, within its height: the y title, if it is text."""
+    l, t, r, b = roi
+    found = [
+        w
+        for w in words
+        if l - 80 <= w[0] and w[2] <= l and t - 2 <= w[1] and w[3] <= b + 2
+        and not re.fullmatch(r"[-−+]?[\d.,]+(?:[eE][-+]?\d+)?", w[4])
+    ]
+    return " ".join(w[4] for w in sorted(found, key=lambda w: (w[0], -w[3])))
+
+
+def _panel_role(title: str) -> str:
+    for role, pattern in PANEL_ROLES:
+        if re.search(pattern, title, re.IGNORECASE):
+            return role
+    return "lower_panel"
+
+
+def _shared_x(paths: list[dict], words: list, rois: list, axes: list) -> dict[int, dict]:
+    """Give the x axis of the bottom panel of a column to the panels above it that print no numbers.
+
+    A stacked plot prints the x numbers only under its bottom panel. The bottom panel's calibrated x
+    axis is copied to a panel above only when every labelled tick of the bottom panel has a tick at
+    the same position (within SHARED_X_TICK) on the upper panel's x side: equal widths alone could be
+    chance. An upper panel with its own calibrated x axis keeps it. ``axes`` holds [x, xe, y, ye] per
+    panel and is updated in place.
+
+    When the lower panels are shorter than the top one, the column is a main plot with ratio-like
+    panels: the top panel is ``main`` and each lower panel's role is read from its y title
+    (``ratio``, ``pull``, ``significance``), ``lower_panel`` when the title says nothing or is not
+    PDF text. A column of equal panels is a grid and gets no roles.
+    """
+    roles = {}
+    for column in _columns(rois):
+        bottom = column[-1]
+        x = axes[bottom][0]
+        if x is not None:
+            labelled = [a["position"] for a in x["anchors"]]
+            for i in column[:-1]:
+                if axes[i][0] is not None:
+                    continue
+                ticks = _tick_lengths(paths, rois[i], "x") or _tick_lengths(paths, rois[i], "x", relaxed=True)
+                if all(any(abs(p - q) <= SHARED_X_TICK for q in ticks) for p in labelled):
+                    axes[i][0] = {**copy.deepcopy(x), "shared_from_panel": bottom + 1}
+                    axes[i][1] = {
+                        "reason": "x_axis_shared_with_panel_below",
+                        "source_panel": bottom + 1,
+                        "matched_ticks": len(labelled),
+                        "own_axis": axes[i][1],
+                    }
+        heights = [rois[i][3] - rois[i][1] for i in column]
+        if all(h < 0.8 * heights[0] for h in heights[1:]):
+            roles[column[0]] = {"panel_role": "main"}
+            for i in column[1:]:
+                title = _y_title(words, rois[i])
+                roles[i] = {"panel_role": _panel_role(title), "y_title_text": title}
+    return roles
 
 
 def _propose_1d(path: Path) -> tuple[dict | None, dict]:
@@ -645,7 +993,7 @@ def _propose_1d(path: Path) -> tuple[dict | None, dict]:
             return None, {"reason": "multiple_pdf_pages"}
         page = document[0]
         prepare_pdf_orientation(page, "display")
-        paths = page.get_drawings()
+        paths = drawings(page)
         words = _axis_words(page)
         if len(paths) > 20000:
             return None, {"reason": "vector_complexity_limit"}
@@ -666,10 +1014,12 @@ def _propose_1d(path: Path) -> tuple[dict | None, dict]:
             }
         configs = []
         panels = []
-        for index, roi in enumerate(sorted(boxes, key=lambda r: (r[1], r[0])), 1):
-            x, xe = infer_axis(paths, words, roi, "x")
-            y, ye = infer_axis(paths, words, roi, "y")
-            panel = {"roi": roi, "x": xe, "y": ye, "missing_requirements": []}
+        ordered = sorted(boxes, key=lambda r: (r[1], r[0]))
+        axes = [[*infer_axis(paths, words, roi, "x"), *infer_axis(paths, words, roi, "y")] for roi in ordered]
+        roles = _shared_x(paths, words, ordered, axes)
+        for index, (roi, (x, xe, y, ye)) in enumerate(zip(ordered, axes), 1):
+            role = roles.get(index - 1, {})
+            panel = {"roi": roi, "x": xe, "y": ye, "missing_requirements": [], **role}
             if x is None or y is None:
                 if x is None:
                     panel["missing_requirements"].append("X: " + xe["reason"])
@@ -689,6 +1039,7 @@ def _propose_1d(path: Path) -> tuple[dict | None, dict]:
                 "proposal_method": METHOD,
                 "review_status": "pending",
                 "manual_interventions": [],
+                **role,
             }
             config["series"] = infer_series(paths, Calibration(config))
             config["digitization_readiness"] = "ready" if config["series"] else "series_selection_required"
@@ -852,7 +1203,7 @@ def _propose_2d(path: Path) -> tuple[dict | None, dict]:
             return None, {"reason": "multiple_pdf_pages", "missing_requirements": ["single PDF page"]}
         page = document[0]
         prepare_pdf_orientation(page, "display")
-        paths = page.get_drawings()
+        paths = drawings(page)
         words = _axis_words(page)
         if len(paths) > 20000:
             return None, {
@@ -1213,7 +1564,7 @@ def ocr_axis_candidates(path: Path) -> dict:
             prepare_pdf_orientation(page, "display")
             pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
             image = np.array(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))[:, :, ::-1].copy()
-            paths = page.get_drawings()
+            paths = drawings(page)
             factor = 2.0
     else:
         image = np.array(Image.open(path).convert("RGB"))[:, :, ::-1].copy()
@@ -1489,6 +1840,14 @@ def run_calibration(
                 inputs[asset["asset_id"]] = path
                 if sha256_file(path) != asset["sha256"]:
                     raise ValueError("asset hash mismatch")
+                # EPS/PS as PDF, a multi-page PDF as the page LaTeX shows: the file digitization reads.
+                source = path
+                path, view = asset_view(path, asset, output_dir / "converted")
+                if view:
+                    report.update(view)
+                    # The review draws on the file that was calibrated; the source stays listed.
+                    inputs[asset["asset_id"]] = path
+                    inputs[asset["asset_id"] + ":source"] = source
                 report["source_inspection"] = inspect_representation(path)
                 report["routing"] = {
                     "preferred": (

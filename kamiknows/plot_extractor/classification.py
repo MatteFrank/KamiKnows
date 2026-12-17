@@ -24,7 +24,7 @@ from kamiknows.common import (
     write_manifest,
 )
 from kamiknows.parsing import clean_latex_text
-from .assets import local_path
+from .assets import asset_view, local_path
 from .latex import COMMAND, group, issue, scan
 from .records import CLASSIFIED_SCHEMA_VERSION, SCHEMA_VERSION, FigureRecord, PanelRecord
 
@@ -1232,7 +1232,9 @@ def run_visual_preparation(
         for index, (asset, path) in enumerate(zip(figure.source_assets, paths), 1):
             asset_folder = folder / f"asset_{index:03d}"
             asset_folder.mkdir()
-            sheet = render_sheet([path], asset_folder)
+            # The same view (EPS/PS as PDF, the page LaTeX shows) as calibration and digitization.
+            view, _ = asset_view(path, asset, asset_folder / "converted")
+            sheet = render_sheet([view], asset_folder)
             rendered.append(
                 {
                     "asset_id": asset["asset_id"],
@@ -1405,7 +1407,8 @@ def run_visual_classification(
                     asset_folder = folder / f"asset_{number:03d}"
                     asset_folder.mkdir()
                     if prepared_images_dir is None:
-                        sheet = render_sheet([path], asset_folder)
+                        view, _ = asset_view(path, asset, asset_folder / "converted")
+                        sheet = render_sheet([view], asset_folder)
                     else:
                         candidates = [
                             p for p in prepared[figure_id]["assets"] if p["asset_id"] == asset["asset_id"]
@@ -1422,9 +1425,12 @@ def run_visual_classification(
                     item.update(
                         image=str(sheet.relative_to(output_dir)),
                         image_sha256=sha256_file(sheet),
-                        pdf_page_policy="page_1_only",
+                        pdf_page_policy="includegraphics_page",
                     )
-                    cached = cache.get(asset["sha256"])
+                    # One file shown at different includegraphics pages is different images.
+                    page = str((asset.get("layout") or {}).get("page") or 1).strip("{} ")
+                    cache_key = (asset["sha256"], page)
+                    cached = cache.get(cache_key)
                     if cached:
                         import copy
 
@@ -1470,7 +1476,7 @@ def run_visual_classification(
                         item.update(status="predicted", cache_hit=False)
                         import copy
 
-                        cache[asset["sha256"]] = {
+                        cache[cache_key] = {
                             "asset_id": asset["asset_id"],
                             "prediction": copy.deepcopy(item["prediction"]),
                         }
@@ -1493,7 +1499,7 @@ def run_visual_classification(
                                 )
                             except (ValueError, OSError, requests.RequestException) as exc:
                                 item["description_error"] = str(exc)
-                        cache[asset["sha256"]]["prediction"] = copy.deepcopy(prediction)
+                        cache[cache_key]["prediction"] = copy.deepcopy(prediction)
                     item["prediction"]["regions"][0]["asset_number"] = number
                 except (ValueError, OSError, requests.RequestException) as exc:
                     item.update(status="error", error=str(exc), error_type=type(exc).__name__)
@@ -1629,7 +1635,7 @@ def run_visual_classification(
         "inventory_summary": original_summary,
         "manual_review": "pending",
         "contact_sheet_layout": "one_asset_per_image",
-        "pdf_page_policy": "page_1_only",
+        "pdf_page_policy": "includegraphics_page",
     }
     write_json(output_dir / "figure_summary.json", summary)
     write_manifest(

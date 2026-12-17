@@ -30,7 +30,23 @@ python scripts/extract_plots.py inventory \
 Reads `flat.tex` and the source tree of an existing parse run (nothing is
 downloaded again). For every `figure` environment it records the caption, the
 LaTeX label and each `\includegraphics` file, resolved against `\graphicspath`
-and hashed with SHA-256.
+and hashed with SHA-256. The older macros `\epsfig{file=...}`,
+`\psfig{figure=...}`, `\epsfbox{...}` and `\epsffile{...}` are read as
+`\includegraphics` (their `width`, `height`, `angle` keys become layout
+options; `graphics_command` records the macro as written). Accepted files: PNG,
+JPEG, PDF, EPS, PS, SVG.
+
+EPS and PS files are converted to PDF with Ghostscript (`-dSAFER -dEPSCrop
+-dAutoRotatePages=/None`) when they are classified, calibrated and digitized;
+each step converts the same bytes, so all see the same page and coordinates.
+A multi-page PDF is likewise reduced to the page LaTeX shows
+(`\includegraphics[page=N]`, page 1 by default). The PDFs are cached by the
+source SHA-256 in `converted/` inside the run directory; `source_conversion`
+(Ghostscript version, both hashes) and `page_selection` (page, page count,
+hashes) in the calibration report and in the digitized record say what was
+read. The source file is never changed. Ghostscript writes closed four-line
+paths, such as plot frames, as quadrilaterals: an upright one is read as a
+rectangle, so its frame is found like any other.
 
 - `figures.jsonl`: one record per figure, with its `source_assets`
   (`<paper>::figure::0001::asset::01`, path, format, hash, LaTeX layout options).
@@ -109,6 +125,18 @@ coordinates to physical values. It is fully automatic; `--figure-ids` and
    not always say what the axis is: when two axes share one ("Cell ID") or
    one has none, the plot chunk says that the paper text has to tell which
    quantity each axis measures.
+   **Stacked panels.** A main plot with a ratio panel under it (or a column
+   of a grid) prints the x numbers only under the bottom panel. Panels whose
+   left and right sides agree within 3 pt and that are at most 25 pt apart
+   form a column; the bottom panel's x axis is copied to a panel above it
+   only when every labelled tick of the bottom panel has a tick at the same
+   position (within 0.5 pt) on that panel, recorded as `shared_from_panel`.
+   When the lower panels are shorter than the top one, the top panel has
+   `panel_role: main` and each lower one `ratio`, `pull` or `significance`,
+   read from its y title (`y_title_text`), or `lower_panel` when the title
+   says nothing or is not PDF text. Every panel keeps its own y axis, and
+   digitization reads each panel with its own axes; the role follows its
+   series.
 4. **Colour bar.** 2D maps also need a calibrated colour bar (the Z axis).
 5. **OCR fallback.** When the PDF has no usable text (raster images, labels
    drawn as outlines), RapidOCR reads the labels; OCR proposals need the same
@@ -331,6 +359,10 @@ evaluated fewer tokens than a quarter of those characters is flagged
   `trim={0cm 0 0cm 0cm}` shows the whole source and is not a crop.
 - Histograms narrower than a quarter of the frame are not selected
   automatically (see "Which vector paths are data").
+- Old figures included with `angle=90` or `angle=-90` (frequent with
+  `\epsfig`/`\psfig`) are rotated by LaTeX: like any non-zero `angle`, they are
+  reported, not digitized. Tick labels in Type 3 bitmap fonts (old dvips EPS)
+  are not PDF text, so those axes need OCR or manual review.
 
 On the fastcalo corpus one automatic run with the Gemma 4 31B classification
 and the axis titles digitizes 164 of the 224 images (562 series: 57 2D maps,

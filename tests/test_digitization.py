@@ -14,6 +14,7 @@ from kamiknows.plot_extractor.digitization import (
     Backend,
     Calibration,
     ExtractionError,
+    panel_series,
     vector_series,
 )
 from kamiknows.plot_extractor.records import PlotDataRecord
@@ -130,6 +131,39 @@ def test_scatter_log_errors_and_histogram_band():
     result = vector_series([line([[10, 20], [50, 30]]), line([[10, 40], [50, 50]])], Calibration(c))[0]
     assert result["y"] == [None, None]
     assert result["displayed_uncertainties"][0]["lower"] == 6
+
+
+def test_curve_ending_on_the_frame_edge_by_rounding_is_kept():
+    c = config()
+    series = vector_series([line([[0, 100.03], [50, 50], [100, -0.02]])], Calibration(c))[0]
+    assert series["x"] == pytest.approx([0, 5, 10]) and series["y"] == pytest.approx([0, 5, 10], abs=0.01)
+    with pytest.raises(ExtractionError, match="out-of-ROI"):
+        vector_series([line([[0, 100], [50, 50], [100.6, 0]])], Calibration(c))
+
+
+def test_subpath_keeps_the_curve_and_not_its_legend_sample():
+    c = config()
+    curve = line([[10, 90], [50, 50], [90, 10]])
+    curve["items"] += [["l", [60, 80], [80, 80]]]  # legend sample drawn in the same path
+    with pytest.raises(ExtractionError, match="disconnected"):
+        vector_series([curve], Calibration(c))
+    c["series"][0]["subpath"] = 0
+    assert vector_series([curve], Calibration(c))[0]["x"] == [1, 5, 9]
+    c["series"][0]["subpath"] = 2
+    with pytest.raises(ExtractionError, match="subpath"):
+        vector_series([curve], Calibration(c))
+
+
+def test_curve_drawn_in_separate_segments_is_stitched():
+    c = config()
+    c["series"][0].update(path_indices=[0, 1, 2], stitched=True)
+    pieces = [line([[30, 70], [10, 90]]), line([[30, 70], [50, 50]]), line([[90, 10], [50, 50]])]
+    series = vector_series(pieces, Calibration(c))[0]
+    assert series["x"] == [1, 3, 5, 9] and series["sampling"]["kind"] == "stitched_polyline_vertices"
+    assert series["stitched_paths"] == 3
+    pieces[2] = line([[90, 10], [55, 50]])
+    with pytest.raises(ExtractionError, match="end to end"):
+        vector_series(pieces, Calibration(c))
 
 
 def test_ambiguous_hidden_stacked_and_outside():
@@ -276,6 +310,35 @@ def test_pipeline_benchmark_and_immutability(visual_run, tmp_path, monkeypatch):
     assert all(p.read_bytes() == v for p, v in before.items())
     with pytest.raises((ValueError, FileExistsError)):
         run_digitization(parsed_dir=parsed, classified_dir=classified, output_dir=output)
+
+
+def test_unresolved_asset_gets_a_record_instead_of_failing(tmp_path):
+    from kamiknows import parsing
+
+    parsed = tmp_path / "parsed"
+    root = parsed / "papers" / "synthetic" / "source"
+    root.mkdir(parents=True)
+    latex = (
+        r"\documentclass{article}\begin{document}\section{Results}\begin{figure}\includegraphics{missing.png}"
+        r"\caption{A plot whose file is not in the source.}\end{figure}\end{document}"
+    )
+    (root / "main.tex").write_text(latex)
+    flat = parsing.flatten_latex_file(root / "main.tex", root)
+    (root.parent / "flat.tex").write_text(flat)
+    sections, _, _ = parsing.parse_latex(flat)
+    write_json(root.parent / "sections.json", sections)
+    write_jsonl(parsed / "papers.jsonl", [{"paper_id": "synthetic", "status": "success"}])
+    write_manifest(parsed, step="parse", params={}, inputs={}, summary={})
+    run_inventory(parsed_dir=parsed, output_dir=tmp_path / "inventory")
+    run_classification(inventory_dir=tmp_path / "inventory", output_dir=tmp_path / "classified")
+    asset = read_jsonl(tmp_path / "classified" / "figures.jsonl")[0]["source_assets"][0]
+    assert asset["status"] == "unresolved" and asset["format"] is None
+    summary = run_digitization(parsed_dir=parsed, classified_dir=tmp_path / "classified",
+                               output_dir=tmp_path / "digitized")
+    records = read_jsonl(tmp_path / "digitized" / "digitized_data.jsonl")
+    assert summary["records"] == len(records) == 1
+    assert records[0]["provenance"]["asset_id"] == asset["asset_id"]
+    assert records[0]["extraction_status"] != "success"
 
 
 def test_missing_calibration_source_change_and_selection(visual_run, tmp_path, monkeypatch):
@@ -485,6 +548,71 @@ def test_optional_pymupdf_integration(tmp_path):
     series, metadata = Backend("pymupdf").digitize(path, Calibration(config()), tmp_path)
     assert series[0]["x"] == [1, 5, 9] and series[0]["y"] == [1, 5, 9]
     assert metadata["page"] == 1 and path.read_bytes() == before
+
+
+def two_panels():
+    """Left panel x 0..10 on [0, 100], right panel x 100..200 on [200, 300]; same y."""
+    left = {**config(), "panel_index": 1, "series": [{**config()["series"][0], "series_id": "path_0"}]}
+    right = copy.deepcopy(left)
+    right.update(panel_index=2, roi=[200, 0, 300, 100])
+    right["x"]["anchors"] = [{"position": 200, "value": 100}, {"position": 300, "value": 200}]
+    right["series"] = [{**left["series"][0], "series_id": "path_1", "path_indices": [1]}]
+    whole = {**left, "roi": [0, 0, 300, 100], "series": [], "panels_1d": [left, right], "panel_count": 2}
+    paths = [line([[10, 90], [50, 50], [90, 10]]), line([[210, 90], [250, 50], [290, 10]])]
+    return whole, paths
+
+
+def test_each_panel_is_digitized_with_its_own_axes():
+    whole, paths = two_panels()
+    series, skipped = panel_series(paths, whole)
+    assert [s["panel_index"] for s in series] == [1, 2] and skipped == []
+    assert [s["series_id"] for s in series] == ["panel_1_path_0", "panel_2_path_1"]
+    assert series[0]["x"] == [1, 5, 9] and series[1]["x"] == [110, 150, 190]
+    assert series[0]["y"] == series[1]["y"] == [1, 5, 9]
+
+
+def test_panels_without_axes_or_curves_are_listed_not_guessed():
+    whole, paths = two_panels()
+    whole["panels_1d"][1]["series"] = []
+    whole["uncalibrated_panels"] = [{"panel_index": 3, "missing_requirements": ["X: no ticks"]}]
+    series, skipped = panel_series(paths, whole)
+    assert [s["panel_index"] for s in series] == [1]
+    assert skipped == [
+        {"panel_index": 2, "reason": "series_selection_required"},
+        {"panel_index": 3, "reason": "axes_not_calibrated"},
+    ]
+    # A curve leaving its own panel is refused for that panel only.
+    whole["panels_1d"][1]["series"] = [{**whole["panels_1d"][0]["series"][0], "path_indices": [0]}]
+    whole["panels_1d"][1]["series"][0]["series_id"] = "path_0b"
+    series, skipped = panel_series(paths, whole)
+    assert [s["panel_index"] for s in series] == [1] and "out-of-ROI" in skipped[0]["reason"]
+    whole["panels_1d"][0]["series"] = []
+    with pytest.raises(ExtractionError, match="no panel"):
+        panel_series(paths, whole)
+
+
+def test_multipanel_overlay_uses_each_panel_calibration(tmp_path):
+    from kamiknows.plot_extractor.validation import overlay
+
+    whole, paths = two_panels()
+    series, _ = panel_series(paths, whole)
+    for s in series:
+        s["bins"], s["baseline"] = [[s["x"][0], s["x"][1]]] * 3, s["y"][0]
+    (tmp_path / "source.png").write_bytes(_png(300, 100))
+    record = {"data_id": "d", "series": series, "raw_source": {"render_scale": 1},
+              "calibration": Calibration(whole).metadata()}
+    svg = (tmp_path / overlay(record, tmp_path)["path"]).read_text()
+    # right-panel bins drawn in the right panel, not mapped through the left panel's axes (x=1100)
+    assert 'points="210.0,90.0 210.0,' in svg and "1100.0" not in svg
+
+
+def _png(width, height):
+    import io
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), "white").save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 def test_step_histogram_preserves_plateaus_without_inventing_bins(tmp_path):
@@ -824,3 +952,144 @@ def test_only_includegraphics_options_that_change_the_display_block_full_extract
     from kamiknows.plot_extractor.pipeline import _changes_display
 
     assert _changes_display(layout) is changes
+
+
+def test_quad_drawings_are_saved_as_plain_numbers(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    from kamiknows.plot_extractor.digitization import _plain, read_pdf
+
+    quad = pymupdf.Quad((10, 20), (30, 20), (10, 40), (30, 40))
+    assert _plain(quad) == [[10, 20], [30, 20], [10, 40], [30, 40]]
+    path = tmp_path / "quad.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=100, height=100)
+        shape = page.new_shape()
+        shape.draw_quad(pymupdf.Rect(20, 20, 60, 50).morph(pymupdf.Point(40, 35), pymupdf.Matrix(30)))
+        shape.finish(color=(0, 0, 0))
+        shape.commit()
+        doc.save(path)
+    _, metadata, _ = read_pdf(path, Calibration(config()), 72)
+    assert any(item[0] == "qu" for p in metadata["paths"] for item in p["items"])
+    json.dumps(metadata)  # was: Object of type Point is not JSON serializable
+
+
+EPS_LINE = b"""%!PS-Adobe-3.0 EPSF-3.0
+%%BoundingBox: 0 0 100 100
+newpath 10 10 moveto 50 50 lineto 90 90 lineto 0 setgray 1 setlinewidth stroke
+showpage
+"""
+
+
+def test_eps_is_digitized_through_its_ghostscript_pdf(tmp_path):
+    import shutil
+
+    if shutil.which("gs") is None:
+        pytest.skip("Ghostscript not installed")
+    pytest.importorskip("pymupdf")
+    from kamiknows.plot_extractor.assets import postscript_to_pdf
+
+    source = tmp_path / "plot.eps"
+    source.write_bytes(EPS_LINE)
+    pdf, conversion = postscript_to_pdf(source, tmp_path / "converted")
+    again, _ = postscript_to_pdf(source, tmp_path / "converted")
+    assert again == pdf and pdf.suffix == ".pdf" and source.read_bytes() == EPS_LINE
+    assert conversion["converted_from"] == "eps" and conversion["source_sha256"] == sha256_file(source)
+    assert conversion["converter"].startswith("ghostscript ")
+    # PostScript y grows upwards: the same line as the native-PDF test, same values.
+    (tmp_path / "work").mkdir()
+    series, metadata = Backend("pymupdf").digitize(pdf, Calibration(config()), tmp_path / "work")
+    assert metadata["width"] == metadata["height"] == 100
+    assert series[0]["x"] == pytest.approx([1, 5, 9]) and series[0]["y"] == pytest.approx([1, 5, 9])
+    assert postscript_to_pdf(tmp_path / "plot.pdf", tmp_path / "converted") == (tmp_path / "plot.pdf", None)
+
+
+def test_broken_postscript_is_a_per_asset_error_without_leftovers(tmp_path):
+    import shutil
+
+    if shutil.which("gs") is None:
+        pytest.skip("Ghostscript not installed")
+    from kamiknows.plot_extractor.assets import postscript_to_pdf
+
+    source = tmp_path / "broken.eps"
+    source.write_bytes(b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\nthis is not postscript\n")
+    with pytest.raises(ValueError, match="Ghostscript"):
+        postscript_to_pdf(source, tmp_path / "converted")
+    assert list((tmp_path / "converted").iterdir()) == []
+
+
+def test_upright_quads_are_read_as_rectangles_and_rotated_ones_are_not():
+    pymupdf = pytest.importorskip("pymupdf")
+    from kamiknows.plot_extractor.digitization import _axis_aligned_rect
+
+    upright = pymupdf.Quad((180, 41), (309, 41), (180, 148.2), (309, 148.2))
+    assert _axis_aligned_rect(upright) == pymupdf.Rect(180, 41, 309, 148.2)
+    rotated = pymupdf.Rect(20, 20, 60, 50).morph(pymupdf.Point(40, 35), pymupdf.Matrix(30))
+    assert _axis_aligned_rect(rotated) is None
+
+
+EPS_FRAME = b"""%!PS-Adobe-3.0 EPSF-3.0
+%%BoundingBox: 0 0 200 150
+0 setgray 1 setlinewidth
+newpath 20 20 moveto 180 20 lineto 180 130 lineto 20 130 lineto 20 20 lineto stroke
+showpage
+"""
+
+
+def test_ghostscript_frame_quad_is_found_as_plot_frame(tmp_path):
+    import shutil
+
+    if shutil.which("gs") is None:
+        pytest.skip("Ghostscript not installed")
+    pymupdf = pytest.importorskip("pymupdf")
+    from kamiknows.plot_extractor.assets import postscript_to_pdf
+    from kamiknows.plot_extractor.calibration import frames
+    from kamiknows.plot_extractor.digitization import drawings
+
+    source = tmp_path / "frame.eps"
+    source.write_bytes(EPS_FRAME)
+    pdf, _ = postscript_to_pdf(source, tmp_path / "converted")
+    with pymupdf.open(pdf) as document:
+        page = document[0]
+        raw = page.get_drawings()
+        normalized = drawings(page)
+    assert len(normalized) == len(raw)  # path indices are unchanged
+    # Closed by a lineto back to the start, not closepath, as old plotting programs do:
+    # Ghostscript then writes the box as a quad.
+    assert [i[0] for p in raw for i in p["items"]] == ["qu"]
+    assert frames(raw) == []  # the frame was invisible before
+    assert [i[0] for p in normalized for i in p["items"]] == ["re"]
+    assert frames(normalized) == [pytest.approx([20, 20, 180, 130], abs=0.5)]
+
+
+def test_includegraphics_page_selects_one_page_of_a_multipage_pdf(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    from kamiknows.plot_extractor.assets import asset_view, pdf_page
+
+    source = tmp_path / "pages.pdf"
+    with pymupdf.open() as doc:
+        for width in (100, 200, 300):
+            page = doc.new_page(width=width, height=50)
+            page.draw_line((10, 10), (width - 10, 40))
+        doc.save(source)
+    before = source.read_bytes()
+    second, info = pdf_page(source, "{2}", tmp_path / "views")
+    with pymupdf.open(second) as doc:
+        assert doc.page_count == 1 and doc[0].rect.width == 200
+    assert info["selected_page"] == 2 and info["source_pages"] == 3
+    assert info["source_sha256"] == sha256_file(source) and source.read_bytes() == before
+    assert pdf_page(source, "2", tmp_path / "views")[0] == second  # cached
+    first, info = pdf_page(source, None, tmp_path / "views")  # LaTeX shows page 1 by default
+    with pymupdf.open(first) as doc:
+        assert doc.page_count == 1 and doc[0].rect.width == 100
+    with pytest.raises(ValueError, match="outside"):
+        pdf_page(source, 4, tmp_path / "views")
+    with pytest.raises(ValueError, match="positive integer"):
+        pdf_page(source, "two", tmp_path / "views")
+    single = tmp_path / "single.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page(width=100, height=50)
+        doc.save(single)
+    assert pdf_page(single, None, tmp_path / "views") == (single, None)
+    view, provenance = asset_view(source, {"layout": {"page": "3"}}, tmp_path / "views")
+    assert provenance["page_selection"]["selected_page"] == 3 and "source_conversion" not in provenance
+    assert asset_view(tmp_path / "plot.png", {"layout": {}}, tmp_path / "views") == (tmp_path / "plot.png", {})

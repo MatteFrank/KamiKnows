@@ -12,7 +12,120 @@ from kamiknows.common import sha256_file
 
 from .latex import Command, Document, Environment, issue, option_values, scan
 
-EXTENSIONS = (".png", ".jpg", ".jpeg", ".pdf", ".eps", ".svg")
+EXTENSIONS = (".png", ".jpg", ".jpeg", ".pdf", ".eps", ".ps", ".svg")
+POSTSCRIPT = (".eps", ".ps")
+GHOSTSCRIPT_SECONDS = 45
+
+
+def postscript_to_pdf(path: Path, directory: Path) -> tuple[Path, dict[str, Any] | None]:
+    """Give EPS/PS assets a PDF view with Ghostscript; other files are returned unchanged.
+
+    The PDF keeps the vector paths and text of the PostScript, so calibration and
+    digitization treat it as any native PDF. Both convert the same source bytes with
+    the same Ghostscript, hence see the same page coordinates. The source is never
+    modified; the PDF is cached by the source SHA-256 inside ``directory``.
+    """
+    import shutil
+    import subprocess
+
+    if path.suffix.lower() not in POSTSCRIPT:
+        return path, None
+    gs = shutil.which("gs")
+    if gs is None:
+        raise ValueError("Ghostscript (gs) not found: EPS/PS assets cannot be converted to PDF")
+    digest = sha256_file(path)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{digest}.pdf"
+
+    def run(arguments: list[str]) -> subprocess.CompletedProcess:
+        # ValueError, like every other per-asset failure, so one bad file never stops a run.
+        try:
+            return subprocess.run(arguments, capture_output=True, timeout=GHOSTSCRIPT_SECONDS, check=True)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"Ghostscript timed out after {GHOSTSCRIPT_SECONDS} s") from exc
+        except subprocess.CalledProcessError as exc:
+            message = exc.stderr.decode(errors="replace").strip()[-300:]
+            raise ValueError(f"Ghostscript failed: {message}") from exc
+
+    version = run([gs, "--version"]).stdout.decode().strip()
+    if not target.is_file():
+        partial = target.with_suffix(".partial.pdf")
+        # -dSAFER: the PostScript is untrusted code. -dEPSCrop: the page is the
+        # BoundingBox. AutoRotatePages=/None: no rotation guessed from text direction.
+        try:
+            run(
+                [
+                    gs, "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop",
+                    "-dAutoRotatePages=/None", "-sDEVICE=pdfwrite", f"-sOutputFile={partial}", str(path),
+                ]  # fmt: skip
+            )
+        except ValueError:
+            partial.unlink(missing_ok=True)
+            raise
+        if not partial.is_file() or partial.stat().st_size == 0:
+            partial.unlink(missing_ok=True)
+            raise ValueError("Ghostscript wrote no PDF")
+        partial.replace(target)
+    return target, {
+        "converted_from": path.suffix.lower().lstrip("."),
+        "source_sha256": digest,
+        "pdf_sha256": sha256_file(target),
+        "converter": f"ghostscript {version}",
+        "options": ["-dSAFER", "-dEPSCrop", "-dAutoRotatePages=/None", "-sDEVICE=pdfwrite"],
+    }
+
+
+def pdf_page(path: Path, page: Any, directory: Path) -> tuple[Path, dict[str, Any] | None]:
+    """The page LaTeX shows, as a one-page PDF: ``page=N`` of includegraphics, else page 1.
+
+    Every later step reads page 1 of a one-page PDF; a multi-page file is reduced to the
+    displayed page (cached by source SHA-256 and page number). A one-page file is returned
+    unchanged.
+    """
+    import pymupdf
+
+    text = str(page).strip("{} ") if page not in (None, "", True) else "1"
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"includegraphics page is not a positive integer: {page!r}")
+    number = int(text)
+    with pymupdf.open(path) as document:
+        count = document.page_count
+        if count == 1 and number == 1:
+            return path, None
+        if number > count:
+            raise ValueError(f"includegraphics page {number} outside the {count} pages of the PDF")
+        digest = sha256_file(path)
+        target = directory / f"{digest}_page{number}.pdf"
+        if not target.is_file():
+            directory.mkdir(parents=True, exist_ok=True)
+            partial = target.with_suffix(".partial.pdf")
+            with pymupdf.open() as single:
+                single.insert_pdf(document, from_page=number - 1, to_page=number - 1)
+                single.save(partial)
+            partial.replace(target)
+    return target, {
+        "selected_page": number,
+        "source_pages": count,
+        "source_sha256": digest,
+        "pdf_sha256": sha256_file(target),
+    }
+
+
+def asset_view(path: Path, asset: dict[str, Any], directory: Path) -> tuple[Path, dict[str, Any]]:
+    """What classification, calibration and digitization read for one asset.
+
+    EPS/PS become a PDF (Ghostscript), and a PDF is reduced to the page LaTeX shows.
+    Returns the file to read and its provenance (empty when the source is read as is).
+    """
+    view: dict[str, Any] = {}
+    path, conversion = postscript_to_pdf(path, directory)
+    if conversion:
+        view["source_conversion"] = conversion
+    if path.suffix.lower() == ".pdf":
+        path, selection = pdf_page(path, (asset.get("layout") or {}).get("page"), directory)
+        if selection:
+            view["page_selection"] = selection
+    return path, view
 
 
 def local_path(root: Path, path: Path) -> Path:
@@ -125,6 +238,8 @@ class SourceTree:
             "status": "unresolved",
             "flat_span": [command.start, command.end],
             "includegraphics_raw": document.raw[command.start : command.end],
+            # includegraphics, or the legacy macro (epsfig, psfig, epsfbox, epsffile) read as one.
+            "graphics_command": command.source_command or "includegraphics",
             "options_raw": [document.raw[slice(*span)] for span in command.option_spans],
             "options": options,
             "starred": command.starred,

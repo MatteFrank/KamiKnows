@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from kamiknows.plot_extractor.calibration import propose_pdf, run_calibration
+from kamiknows.plot_extractor.calibration import infer_series, propose_pdf, run_calibration
 from kamiknows.plot_extractor.validation import run_calibration_review
-from kamiknows.plot_extractor.digitization import Calibration, vector_series, read_pdf
+from kamiknows.plot_extractor.digitization import Calibration, panel_series, vector_series, read_pdf
 
 
 def make_pdf(path, log=False, units=True, second=False, tick_count=3, data=None, titles=False):
@@ -70,7 +70,7 @@ def test_pdf_proposal_recovers_independent_ticks_and_excludes_legend(tmp_path, l
     "kwargs,reason",
     [
         ({"second": True}, "no_unique_single_panel_frame"),
-        ({"tick_count": 2}, "axes_need_review"),
+        ({"tick_count": 1}, "axes_need_review"),  # one labelled tick: no scale
     ],
 )
 def test_ambiguous_axes_are_not_promoted(tmp_path, kwargs, reason):
@@ -355,7 +355,7 @@ def test_display_orientation_preserves_rotated_crop_and_source(tmp_path, rotatio
 
 
 @pytest.mark.parametrize("minor_ticks", [True, False])
-def test_two_log_labels_require_minor_tick_evidence_and_axis_multiplier(tmp_path, minor_ticks):
+def test_two_power_of_ten_labels_make_a_log_axis_and_axis_multiplier(tmp_path, minor_ticks):
     import math
 
     pdf = pytest.importorskip("pymupdf")
@@ -379,12 +379,85 @@ def test_two_log_labels_require_minor_tick_evidence_and_axis_multiplier(tmp_path
                 page.draw_line((80, y), (77, y), color=(0, 0, 0))
         doc.save(path)
     config, evidence = propose_pdf(path)
+    # 10^2 and 10 are both powers of ten: logarithmic with or without minor ticks.
+    assert config is not None, evidence
+    assert config["y"]["scale"] == "log10"
+    assert evidence["y"]["log_scale_evidence"] == "two_power_of_ten_labels"
+    assert config["x"]["display_multiplier"] == 1000 and config["x"]["anchors"][-1]["value"] == 100000
+
+
+@pytest.mark.parametrize("minor_ticks", [True, False])
+def test_two_labels_that_are_not_both_powers_of_ten_need_minor_ticks(tmp_path, minor_ticks):
+    import math
+
+    pdf = pytest.importorskip("pymupdf")
+    path = tmp_path / "mixed_labels.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        page.draw_rect(pdf.Rect(80, 40, 280, 220), color=(0, 0, 0))
+        for x, text in [(80, "0"), (180, "50"), (280, "100")]:
+            page.draw_line((x, 220), (x, 224), color=(0, 0, 0))
+            page.insert_text((x - pdf.get_text_length(text, fontsize=10) / 2, 238), text, fontsize=10)
+        # y from 5 to 5*10^2: only the top label is a power-of-ten notation.
+        for y in (40, 220):
+            page.draw_line((80, y), (75, y), color=(0, 0, 0))
+        page.insert_text((50, 43), "10", fontsize=10)
+        page.insert_text((61, 39), "3", fontsize=7)
+        page.insert_text((60, 223), "5", fontsize=10)
+        if minor_ticks:
+            for value in [6, 7, 8, 9, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 200, 300, 400, 500]:
+                y = 220 - 180 * math.log10(value / 5) / math.log10(200)
+                page.draw_line((80, y), (77, y), color=(0, 0, 0))
+        doc.save(path)
+    config, evidence = propose_pdf(path)
     if minor_ticks:
         assert config is not None, evidence
-        assert config["y"]["scale"] == "log10" and evidence["y"]["log_minor_tick_support"] == 8
-        assert config["x"]["display_multiplier"] == 1000 and config["x"]["anchors"][-1]["value"] == 100000
+        assert config["y"]["scale"] == "log10" and evidence["y"]["log_minor_tick_support"] > 0
     else:
         assert config is None
+        assert evidence["y"]["reason"] == "two_label_scale_requires_confirmation"
+
+
+def two_label_y_axis(path, labels, inner_ticks=()):
+    pdf = pytest.importorskip("pymupdf")
+    with pdf.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        page.draw_rect(pdf.Rect(80, 40, 280, 220), color=(0, 0, 0))
+        for x, text in [(80, "0"), (180, "50"), (280, "100")]:
+            page.draw_line((x, 220), (x, 224), color=(0, 0, 0))
+            page.insert_text((x - pdf.get_text_length(text, fontsize=10) / 2, 238), text, fontsize=10)
+        for y, text in zip((220, 40), labels):
+            page.draw_line((80, y), (75, y), color=(0, 0, 0))
+            page.insert_text((70 - pdf.get_text_length(text, fontsize=10), y + 3), text, fontsize=10)
+        for y in inner_ticks:
+            page.draw_line((80, y), (77, y), color=(0, 0, 0))
+        doc.save(path)
+
+
+@pytest.mark.parametrize("labels", [("0.5", "1.5"), ("2", "8"), ("0", "1"), ("-2", "-1")])
+def test_two_labels_without_a_power_of_ten_make_a_linear_axis(tmp_path, labels):
+    path = tmp_path / "two_labels.pdf"
+    two_label_y_axis(path, labels, inner_ticks=[175, 130, 85])  # evenly spaced, as on a linear axis
+    config, evidence = propose_pdf(path)
+    assert config is not None, evidence
+    assert config["y"]["scale"] == "linear"
+    assert sorted(a["value"] for a in config["y"]["anchors"]) == sorted(float(v) for v in labels)
+    expected = "label_not_positive" if float(labels[0]) <= 0 else "two_labels_not_powers_of_ten"
+    assert evidence["y"]["linear_scale_evidence"] == expected
+
+
+def test_two_labels_with_unevenly_spaced_ticks_stay_unverified(tmp_path):
+    path = tmp_path / "uneven.pdf"
+    two_label_y_axis(path, ("2", "8"), inner_ticks=[150, 110, 85, 70])  # log-like spacing
+    config, evidence = propose_pdf(path)
+    assert config is None and evidence["y"]["reason"] == "two_label_scale_requires_confirmation"
+
+
+def test_one_power_of_ten_and_one_other_label_stay_unverified(tmp_path):
+    path = tmp_path / "one_power.pdf"
+    two_label_y_axis(path, ("10", "25"))  # not 10^n notation and no minor ticks
+    config, evidence = propose_pdf(path)
+    assert config is None and evidence["y"]["reason"] == "two_label_scale_requires_confirmation"
 
 
 def test_unit_superscript_is_not_a_tick_label():
@@ -535,7 +608,7 @@ def test_disjoint_1d_panels_have_independent_calibrations(tmp_path, partial):
     left = tmp_path / "left.pdf"
     right = tmp_path / "right.pdf"
     make_pdf(left)
-    make_pdf(right, tick_count=2 if partial else 3)
+    make_pdf(right, tick_count=1 if partial else 3)
     target = tmp_path / "panels.pdf"
     with pdf.open(left) as a, pdf.open(right) as b, pdf.open() as doc:
         page = doc.new_page(width=700, height=260)
@@ -764,3 +837,210 @@ def test_ocr_detects_axes_in_bitmap_only_pdf(tmp_path, monkeypatch):
     proposal = calibration.raster_calibration_proposal(evidence, "histogram_1d")
     assert proposal is not None, evidence
     assert proposal["x"]["scale"] == "linear" and proposal["y"]["scale"] == "linear"
+
+
+def _axis_case(ticks, labels, axis="y", roi=(100, 50, 300, 250)):
+    """Synthetic tick segments and label words for infer_axis (positions in PDF points)."""
+    pymupdf = pytest.importorskip("pymupdf")
+    l, t, r, b = roi
+    paths = []
+    for position, length in ticks:
+        if axis == "y":
+            a, z = pymupdf.Point(l, position), pymupdf.Point(l + length, position)
+        else:
+            a, z = pymupdf.Point(position, b), pymupdf.Point(position, b - length)
+        paths.append({"color": (0, 0, 0), "items": [("l", a, z)]})
+    words = []
+    for number, (position, text) in enumerate(labels):
+        if axis == "y":
+            words.append((l - 30, position - 5, l - 2, position + 5, text, 0, number, 0))
+        else:
+            words.append((position - 8, b + 3, position + 8, b + 13, text, 0, number, 0))
+    return paths, words, list(roi)
+
+
+def test_axis_calibrated_by_strict_ticks_is_unchanged_by_the_relaxed_retry():
+    from kamiknows.plot_extractor.calibration import infer_axis
+
+    paths, words, roi = _axis_case([(50, 5), (150, 5), (250, 5)], [(50, "2"), (150, "1"), (250, "0")])
+    config, details = infer_axis(paths, words, roi, "y")
+    assert config is not None and "tick_detection" not in details
+
+
+@pytest.mark.parametrize(
+    "length,roi",
+    [
+        (0.0, (100, 50, 300, 250)),  # invisible ticks of zero length still mark positions
+        (0.5, (100, 50, 300, 250)),  # half-point ticks of a small panel
+        (15.0, (100, 200, 500, 280)),  # long ticks of a short, wide ratio panel
+    ],
+)
+def test_relaxed_retry_finds_zero_tiny_and_long_ticks(length, roi):
+    from kamiknows.plot_extractor.calibration import infer_axis
+
+    l, t, r, b = roi
+    positions = [t, (t + b) / 2, b]
+    ticks = [(p, length) for p in positions]
+    paths, words, roi = _axis_case(ticks, zip(positions, ["1.5", "1", "0.5"]), roi=roi)
+    config, details = infer_axis(paths, words, roi, "y")
+    assert config is not None, details
+    assert details["tick_detection"] == "relaxed"
+    assert sorted(a["value"] for a in config["anchors"]) == [0.5, 1.0, 1.5]
+
+
+def test_relaxed_retry_keeps_rejecting_ticks_too_long_for_any_frame():
+    from kamiknows.plot_extractor.calibration import infer_axis
+
+    positions = [50, 150, 250]
+    paths, words, roi = _axis_case([(p, 60) for p in positions], zip(positions, ["2", "1", "0"]))
+    config, details = infer_axis(paths, words, roi, "y")
+    assert config is None and details["relaxed_retry_reason"] == "fewer_than_three_unambiguous_ticks"
+
+
+@pytest.mark.parametrize("glyph", ["￿", "�"])
+def test_unreadable_glyph_before_a_number_is_a_minus_when_the_axis_grows_upwards(glyph):
+    from kamiknows.plot_extractor.calibration import infer_axis
+
+    positions = [50, 100, 150, 200, 250]
+    texts = ["0.000"] + [glyph + f"0.00{i}" for i in range(1, 5)]  # 0 at the top, -0.004 at the bottom
+    paths, words, roi = _axis_case([(p, 5) for p in positions], zip(positions, texts))
+    config, details = infer_axis(paths, words, roi, "y")
+    assert config is not None, details
+    assert sorted(a["value"] for a in config["anchors"]) == [-0.004, -0.003, -0.002, -0.001, 0.0]
+    assert details["minus_from_unreadable_glyph"] is True
+
+
+def test_unreadable_glyph_that_would_reverse_the_axis_is_not_taken_as_minus():
+    from kamiknows.plot_extractor.calibration import infer_axis
+
+    positions = [50, 100, 150, 200, 250]
+    texts = ["￿" + f"0.00{i}" for i in range(4, 0, -1)] + ["0.000"]  # -0.004 at the top
+    paths, words, roi = _axis_case([(p, 5) for p in positions], zip(positions, texts))
+    config, details = infer_axis(paths, words, roi, "y")
+    assert config is None and details["reason"] == "unreadable_minus_glyph_reverses_axis"
+
+
+def square_frame():
+    axis = {"scale": "linear", "unit": "", "anchors": [{"position": 0, "value": 0}, {"position": 100, "value": 10}]}
+    return Calibration({"roi": [0, 0, 100, 100], "coordinate_system": "pdf_points", "x": axis, "y": axis})
+
+
+def segment(a, b, color=(1, 0, 0), width=1.0):
+    box = [min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])]
+    return {"items": [["l", a, b]], "rect": box, "color": color, "width": width, "fill": None, "closePath": False}
+
+
+def pieces_of(points, **style):
+    return [segment(a, b, **style) for a, b in zip(points, points[1:])]
+
+
+def test_old_postscript_curve_in_segments_is_stitched_and_read():
+    curve = [[10, 90], [30, 70], [50, 60], [70, 40], [90, 20]]
+    paths = pieces_of(curve)
+    paths[1], paths[3] = paths[3], segment(curve[2], curve[1])  # any order, any direction
+    paths += [segment([0, 50], [100, 50], color=(0.5, 0.5, 0.5))]  # a grid line
+    paths += pieces_of([[0, 0], [0, 100], [100, 100], [100, 0]], color=(0, 0, 0))  # axes in pieces
+    paths += pieces_of([[20, 10], [40, 10], [60, 10]])  # same colour, too short
+    specs = infer_series(paths, square_frame())
+    assert len(specs) == 1 and specs[0]["stitched"] and sorted(specs[0]["path_indices"]) == [0, 1, 2, 3]
+    series = vector_series(paths, Calibration({**square_frame().config, "series": specs}))[0]
+    assert series["x"] == pytest.approx([1, 3, 5, 7, 9]) and series["stitched_paths"] == 4
+
+
+def test_thick_curve_drawn_as_parallel_copies_is_kept_once():
+    curve = [[10, 80], [30, 60], [50, 55], [70, 40], [90, 30]]
+    paths = []
+    for dy in (0, 0.6, 1.2):
+        paths += pieces_of([[x, y + dy] for x, y in curve])
+    paths += pieces_of([[x, y - 20] for x, y in curve])  # another curve, same colour
+    specs = infer_series(paths, square_frame())
+    assert sorted(s.get("parallel_copies", 1) for s in specs) == [1, 3]
+    thick = next(s for s in specs if s.get("parallel_copies") == 3)
+    assert sorted(thick["path_indices"]) == [4, 5, 6, 7]  # the middle copy
+
+
+def test_segments_meeting_at_a_junction_are_not_joined():
+    paths = pieces_of([[10, 50], [30, 50], [50, 50]]) + [segment([30, 50], [30, 10]), segment([50, 50], [90, 50])]
+    assert infer_series(paths, square_frame()) == []
+
+
+def test_curve_and_legend_sample_in_one_path_select_the_curve_piece():
+    curve = pieces_of([[10, 90], [30, 70], [50, 60], [90, 20]])
+    path = {**curve[0], "items": [p["items"][0] for p in curve] + [["l", [60, 15], [80, 15]]]}
+    specs = infer_series([path], square_frame())
+    assert len(specs) == 1 and specs[0]["subpath"] == 0 and specs[0]["geometry"] == "line"
+
+
+def test_curve_ending_a_rounding_error_outside_the_frame_is_selected():
+    path = {**segment([0, 0], [1, 1]), "items": [p["items"][0] for p in pieces_of([[0, 100.04], [40, 60], [70, 40], [100.03, 10]])]}
+    assert [s["geometry"] for s in infer_series([path], square_frame())] == ["line"]
+
+
+def stacked_pdf(path, upper_ticks=(65, 165, 265), lower_top=160, lower_bottom=220, title="Data/MC"):
+    """A main panel without x numbers over a lower panel that prints them."""
+    pdf = pytest.importorskip("pymupdf")
+    with pdf.open() as doc:
+        page = doc.new_page(width=320, height=320)
+        upper, lower = pdf.Rect(60, 30, 270, 150), pdf.Rect(60, lower_top, 270, lower_bottom)
+        for box in (upper, lower):
+            page.draw_rect(box, color=(0, 0, 0))
+        for x in upper_ticks:
+            page.draw_line((x, 150), (x, 146), color=(0, 0, 0))
+        for x, value in zip((65, 165, 265), ["0", "5", "10"]):
+            page.draw_line((x, lower_bottom), (x, lower_bottom - 4), color=(0, 0, 0))
+            page.insert_text((x - pdf.get_text_length(value, fontsize=10) / 2, lower_bottom + 12), value, fontsize=10)
+        span = lower_bottom - lower_top
+        for box, values in ((upper, ["10", "5", "0"]), (lower, ["1.5", "1", "0.5"])):
+            for k, value in enumerate(values):
+                y = box.y0 + 5 + k * (box.height - 10) / 2
+                page.draw_line((60, y), (56, y), color=(0, 0, 0))
+                page.insert_text((53 - pdf.get_text_length(value, fontsize=10), y + 3), value, fontsize=10)
+        if title:
+            page.insert_text((25, lower_bottom - 10), title, fontsize=8, rotate=90)
+        shape = page.new_shape()
+        shape.draw_polyline([(65, 140), (115, 110), (165, 90), (265, 40)])
+        shape.finish(color=(0, 0, 1), closePath=False)
+        shape.draw_polyline([(x, lower_top + span * f) for x, f in ((65, 0.6), (115, 0.5), (165, 0.4), (265, 0.5))])
+        shape.finish(color=(0, 0, 1), closePath=False)
+        shape.commit()
+        doc.save(path)
+
+
+def test_main_panel_borrows_the_x_axis_of_its_ratio_panel(tmp_path):
+    path = tmp_path / "ratio.pdf"
+    stacked_pdf(path)
+    config, evidence = propose_pdf(path, "line_plot")
+    main, ratio = config["panels_1d"]
+    assert config["calibration_completeness"] == "complete"
+    assert main["x"]["shared_from_panel"] == 2 and main["x"]["anchors"] == ratio["x"]["anchors"]
+    assert evidence["panels"][0]["x"]["reason"] == "x_axis_shared_with_panel_below"
+    assert evidence["panels"][0]["x"]["own_axis"]["reason"] == "fewer_than_three_unambiguous_ticks"
+    assert (main["panel_role"], ratio["panel_role"], ratio["y_title_text"]) == ("main", "ratio", "Data/MC")
+    assert main["series"] and ratio["series"]
+    series, skipped = panel_series(read_pdf(path, Calibration(config), 72)[0], config)
+    assert skipped == [] and {s["panel_role"] for s in series} == {"main", "ratio"}
+    assert next(s for s in series if s["panel_role"] == "ratio")["y"] == pytest.approx([0.88, 1.0, 1.12, 1.0], abs=0.01)
+
+
+def test_x_axis_is_not_shared_when_the_ticks_differ(tmp_path):
+    path = tmp_path / "ratio.pdf"
+    stacked_pdf(path, upper_ticks=(75, 175, 255))
+    config, evidence = propose_pdf(path, "line_plot")
+    assert [p["panel_index"] for p in config["panels_1d"]] == [2]
+    assert evidence["panels"][0]["x"]["reason"] == "fewer_than_three_unambiguous_ticks"
+
+
+@pytest.mark.parametrize("title,role", [("Pull", "pull"), ("Signif.", "significance"), (None, "lower_panel")])
+def test_lower_panel_role_comes_from_its_y_title(tmp_path, title, role):
+    path = tmp_path / "ratio.pdf"
+    stacked_pdf(path, title=title)
+    config, _ = propose_pdf(path, "line_plot")
+    assert config["panels_1d"][1]["panel_role"] == role
+
+
+def test_equal_stacked_panels_share_x_without_roles(tmp_path):
+    path = tmp_path / "grid.pdf"
+    stacked_pdf(path, lower_top=160, lower_bottom=280)
+    config, _ = propose_pdf(path, "line_plot")
+    assert config["panels_1d"][0]["x"]["shared_from_panel"] == 2
+    assert all("panel_role" not in p for p in config["panels_1d"])

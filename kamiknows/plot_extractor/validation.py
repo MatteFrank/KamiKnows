@@ -88,7 +88,8 @@ def overlay(record: dict, work_dir: Path) -> dict:
                 elements.append(
                     f'<circle cx="{finite(x)*scale}" cy="{finite(y)*scale}" r="3" fill="none" stroke="{color}"/>'
                 )
-        cal = Calibration(record["calibration"])
+        panels = {p["panel_index"]: p for p in record["calibration"].get("panels_1d", [])}
+        cal = Calibration(panels.get(series.get("panel_index"), record["calibration"]))
         for j, component in enumerate(series.get("displayed_uncertainties", [])):
             if component.get("lower") is not None and component.get("upper") is not None:
                 x = cal.x.position(series["x"][j])

@@ -18,7 +18,7 @@ from kamiknows.common import (
     write_manifest,
 )
 
-from .assets import local_path
+from .assets import asset_view, local_path
 from .inventory import FigureExtractor
 from .latex import issue
 from .records import (
@@ -283,7 +283,12 @@ def run_digitization(
         for asset in figure.source_assets:
             key = (figure.figure_id, asset["asset_id"], asset.get("panel_id"))
             c = configured.get(key)
-            fmt = asset.get("format", "").lower()
+            # An unresolved asset records format None, not a missing key.
+            fmt = (asset.get("format") or "").lower()
+            # EPS/PS are digitized through their Ghostscript PDF, like the calibration.
+            postscript = fmt in {"eps", "ps"}
+            if postscript:
+                fmt = "pdf"
             eligible = "pymupdf" if fmt == "pdf" else None
             # Auto never guesses that paths are distinguishable without a calibrated series mapping.
             if backend == "auto":
@@ -398,6 +403,10 @@ def run_digitization(
                     )
                     if sha256_file(path) != asset.get("sha256"):
                         raise ExtractionError("source_mismatch", "asset SHA256 mismatch")
+                    view = {}
+                    if fmt == "pdf":
+                        path, view = asset_view(path, asset, output_dir / "converted")
+                        record.provenance.update(view)
                     if name != eligible and not (
                         name == "raster" and fmt in {"pdf", "png", "jpg", "jpeg", "webp"}
                     ):
@@ -442,9 +451,29 @@ def run_digitization(
                             }
                             for panel in selected["histogram2d_panels"]
                         ]
+                    if selected.get("panels_1d"):
+                        record.axes["panels"] = [
+                            {
+                                "panel_index": panel["panel_index"],
+                                "panel_role": panel.get("panel_role"),
+                                "x_shared_from_panel": panel["x"].get("shared_from_panel"),
+                                **{
+                                    axis: {
+                                        "scale": panel[axis]["scale"],
+                                        "unit": panel[axis]["unit"],
+                                        "title": panel[axis].get("title"),
+                                    }
+                                    for axis in ("x", "y")
+                                },
+                            }
+                            for panel in selected["panels_1d"]
+                        ]
                     layout = asset.get("layout", {})
-                    if layout.get("page") and str(selected.get("page", 1)) != str(layout["page"]).strip(
-                        "{} "
+                    # A page selected from a multi-page PDF is page 1 of its one-page view.
+                    if (
+                        layout.get("page")
+                        and "page_selection" not in view
+                        and str(selected.get("page", 1)) != str(layout["page"]).strip("{} ")
                     ):
                         raise ExtractionError(
                             "needs_manual_review", "selected PDF page conflicts with includegraphics page"
@@ -467,6 +496,8 @@ def run_digitization(
                         record.source_method = "raster_digitized"
                         record.calibration = Calibration(record.raw_source.pop("effective_calibration")).metadata()
                         record.quality["flags"].append("automatic_vector_to_raster_fallback")
+                    if record.raw_source.get("panels_skipped"):
+                        record.quality["flags"].append("multipanel_some_panels_not_digitized")
                     if any(
                         s.get("cell_source", {}).get("kind") == "rendered_raster_blocks" for s in record.series
                     ):

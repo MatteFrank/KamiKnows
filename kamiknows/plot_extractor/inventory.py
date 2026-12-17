@@ -147,7 +147,9 @@ class FigureExtractor:
             if not assets:
                 warnings.append(
                     issue(
-                        "no_graphics_references", "No explicit includegraphics command in figure.", env.start
+                        "no_graphics_references",
+                        "No includegraphics, epsfig, psfig, epsfbox or epsffile command in figure.",
+                        env.start,
                     )
                 )
             section_id = next(

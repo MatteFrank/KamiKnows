@@ -73,6 +73,7 @@ def inventory(run, tmp_path, name="inventory"):
         ("deep/path/plot.jpeg", "deep/path/plot.jpeg", ""),
         ("plot.jpg", "plot.jpg", ""),
         ("plot.eps", "plot.eps", ""),
+        ("plot.ps", "plot.ps", ""),
         ("plot.svg", "plot.svg", ""),
         ("plot", "plot.PDF", ""),
     ],
@@ -110,6 +111,48 @@ def test_formats_paths_metadata_and_hashes(inventory_run, tmp_path, reference, a
         f"{PAPER_ID}:sections",
         f"{PAPER_ID}:source:extracted/main.tex",
     } <= manifest["inputs"].keys()
+
+
+def test_legacy_epsfig_psfig_epsfbox_are_inventoried_as_graphics(inventory_run, tmp_path):
+    run, root = inventory_run(
+        r"""
+\begin{figure}
+\centerline{\epsfig{file=a.eps,width=5cm,angle=-90}}
+\psfig{figure=figs/b.ps,height=4cm}
+\epsfxsize=6cm\epsfbox[0 0 100 100]{c.eps}
+\epsffile{d}
+\caption{Old macros.}
+\end{figure}
+""",
+        ["a.eps", "figs/b.ps", "c.eps", "d.eps"],
+    )
+    summary, figures, _ = inventory(run, tmp_path)
+    assets = figures[0]["source_assets"]
+    assert summary["resolved_references"] == 4
+    assert [a["path"] for a in assets] == [
+        "extracted/a.eps",
+        "extracted/figs/b.ps",
+        "extracted/c.eps",
+        "extracted/d.eps",
+    ]
+    assert [a["format"] for a in assets] == ["eps", "ps", "eps", "eps"]
+    assert [a["graphics_command"] for a in assets] == ["epsfig", "psfig", "epsfbox", "epsffile"]
+    assert assets[0]["options"] == {"width": "5cm", "angle": "-90"}
+    assert assets[0]["layout"]["angle"] == "-90"
+    assert assets[1]["options"] == {"height": "4cm"}
+    # The epsfbox BoundingBox option is not read as graphicx keys; the raw text keeps it.
+    assert assets[2]["options"] == {} and assets[2]["includegraphics_raw"] == r"\epsfbox[0 0 100 100]{c.eps}"
+    assert all(a["source_origins"] for a in assets)
+    assert not any(w["code"] == "no_graphics_references" for w in figures[0]["warnings"])
+
+
+def test_epsfig_without_file_key_keeps_an_unresolved_asset(inventory_run, tmp_path):
+    run, _ = inventory_run(r"\begin{figure}\epsfig{width=5cm}\caption{No file.}\end{figure}")
+    _, figures, _ = inventory(run, tmp_path)
+    (asset,) = figures[0]["source_assets"]
+    assert asset["status"] == "unresolved" and asset["graphics_command"] == "epsfig"
+    codes = {w["code"] for w in figures[0]["warnings"]}
+    assert {"malformed_command", "empty_reference"} <= codes
 
 
 def test_star_multiple_repeated_assets_layout_and_deterministic_ids(inventory_run, tmp_path):

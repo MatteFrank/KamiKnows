@@ -9,6 +9,8 @@ from typing import Any
 COMMAND = re.compile(r"\\([A-Za-z@]+|.)", re.S)
 LITERAL_ENVS = {"verbatim", "verbatim*", "Verbatim", "lstlisting", "minted", "comment"}
 PANEL_ENVS = {"subfigure", "subcaptionblock"}
+# Pre-graphicx figure macros of the epsfig/psfig/epsf packages, common before ~2005.
+LEGACY_GRAPHICS = {"epsfig", "psfig", "epsfbox", "epsffile"}
 
 
 def issue(code: str, message: str, offset: int | None = None, **extra: Any) -> dict[str, Any]:
@@ -148,6 +150,8 @@ class Command:
     body_span: tuple[int, int] | None = None
     value_span: tuple[int, int] | None = None
     option_spans: list[tuple[int, int]] = field(default_factory=list)
+    # The macro as written when it is a legacy figure macro read as includegraphics.
+    source_command: str | None = None
 
 
 @dataclass
@@ -186,6 +190,7 @@ def scan(raw: str) -> Document:
         "subcaptionbox",
         "input",
         "include",
+        *LEGACY_GRAPHICS,
         "section",
         "subsection",
         "subsubsection",
@@ -252,6 +257,8 @@ def scan(raw: str) -> Document:
                 command = Command(
                     name, pos, end, value, options, starred, paths, body_span, value_span, option_spans
                 )
+                if name in LEGACY_GRAPHICS:
+                    command = _legacy_graphics(command)
                 commands.append(command)
                 if name == "begin":
                     env = Environment(value, pos, end, stop, False)
@@ -290,8 +297,16 @@ def scan(raw: str) -> Document:
                 pos = end
             except ValueError as exc:
                 warnings.append(issue("malformed_command", str(exc), pos, command=name))
-                if name == "includegraphics":
-                    commands.append(Command(name, pos, match.end(), graphicspath=paths))
+                if name == "includegraphics" or name in LEGACY_GRAPHICS:
+                    commands.append(
+                        Command(
+                            "includegraphics",
+                            pos,
+                            match.end(),
+                            graphicspath=paths,
+                            source_command=None if name == "includegraphics" else name,
+                        )
+                    )
                 pos = match.end()
 
     walk(0, len(text), ())
@@ -304,6 +319,41 @@ def scan(raw: str) -> Document:
         sorted(commands, key=lambda c: c.start),
         sorted(environments, key=lambda e: e.start),
         warnings,
+    )
+
+
+def _legacy_graphics(command: Command) -> Command:
+    """Read \\epsfig{file=...}, \\psfig{figure=...}, \\epsfbox{...} as one includegraphics.
+
+    The file goes to the value and the other keys (width, height, angle, ...) to the
+    options, so asset resolution and layout checks apply unchanged. The [llx lly urx
+    ury] option of \\epsfbox is a BoundingBox, not graphicx keys: it is not kept as
+    options (the raw command text is kept by the inventory).
+    """
+    if command.name in {"epsfig", "psfig"}:
+        values = option_values(command.value)
+        reference = values.pop("file", None)
+        alternative = values.pop("figure", None)
+        reference = reference if reference is not None else alternative
+        if not isinstance(reference, str) or not reference.strip():
+            raise ValueError(f"\\{command.name} without file= or figure= key")
+        reference = reference.strip()
+        if reference.startswith("{") and reference.endswith("}"):
+            reference = reference[1:-1].strip()
+        rest = ",".join(key if value is True else f"{key}={value}" for key, value in values.items())
+        options = [rest] if rest else []
+    else:
+        reference, options = command.value.strip(), []
+    return Command(
+        "includegraphics",
+        command.start,
+        command.end,
+        reference,
+        options,
+        command.starred,
+        command.graphicspath,
+        value_span=command.value_span,
+        source_command=command.name,
     )
 
 
