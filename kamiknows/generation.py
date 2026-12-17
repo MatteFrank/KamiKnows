@@ -371,22 +371,34 @@ def _result_text(result: Any) -> str:
     return result.get("text", json.dumps(result))
 
 
+def _resolve(path: str) -> Path:
+    return Path(path) if Path(path).is_absolute() else REPO_ROOT / path
+
+
+def digitized_catalog(chunk_dir: Path) -> tuple[Catalog, Path, str]:
+    """The digitization run a chunk run was built from: its catalog, directory and data hash."""
+    chunk_manifest = read_manifest(_resolve(str(chunk_dir)), "chunk")
+    if not chunk_manifest["params"].get("digitized_dir"):
+        raise ValueError("--solver needs chunks built with --digitized-dir")
+    directory = _resolve(str(chunk_manifest["params"]["digitized_dir"]))
+    data_sha = read_manifest(directory, "extract_plots")["summary"]["data_sha256"]
+    return load_plots(directory), directory, data_sha
+
+
+def check_plot_links(passages: list[dict[str, Any]], directory: Path, data_sha: str) -> None:
+    """Refuse plot passages that point to digitized data other than the loaded catalog."""
+    for passage in passages:
+        link = passage.get("plot_link")
+        if link and link["digitized_data_sha256"] != data_sha:
+            raise ValueError(f"{passage['chunk_id']} links digitized data that is not in {directory}")
+
+
 def solver_catalog(retrieval: dict[str, Any], contexts: list[dict[str, Any]]) -> tuple[Catalog, Path]:
     """The data behind the retrieved plot chunks: the digitization run the chunk run was built from."""
-    def resolve(path: str) -> Path:
-        return Path(path) if Path(path).is_absolute() else REPO_ROOT / path
-
-    chunk_manifest = read_manifest(resolve(str(retrieval["params"]["dataset_dir"])), "chunk")
-    if not chunk_manifest["params"].get("digitized_dir"):
-        raise ValueError("--solver needs a retrieval over chunks built with --digitized-dir")
-    directory = resolve(str(chunk_manifest["params"]["digitized_dir"]))
-    data_sha = read_manifest(directory, "extract_plots")["summary"]["data_sha256"]
+    catalog, directory, data_sha = digitized_catalog(Path(retrieval["params"]["dataset_dir"]))
     for context in contexts:
-        for passage in context["passages"]:
-            link = passage.get("plot_link")
-            if link and link["digitized_data_sha256"] != data_sha:
-                raise ValueError(f"{passage['chunk_id']} links digitized data that is not in {directory}")
-    return load_plots(directory), directory
+        check_plot_links(context["passages"], directory, data_sha)
+    return catalog, directory
 
 
 # Ollama

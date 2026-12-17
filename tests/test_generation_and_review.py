@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from kamiknows import chunking, generation, retrieval, review
+from kamiknows import chat, chunking, generation, retrieval, review
 from kamiknows.common import read_jsonl, read_manifest
 
 PASSAGES = [{"label": "C1", "chunk_id": "a1"}, {"label": "C2", "chunk_id": "b1"}]
@@ -360,6 +360,87 @@ def test_solver_catalog_needs_plot_data(tmp_path):
     write_manifest(chunks, step="chunk", params={"chunker": "sentence", "digitized_dir": None}, inputs={}, summary={})
     with pytest.raises(ValueError, match="--digitized-dir"):
         generation.solver_catalog({"params": {"dataset_dir": str(chunks)}}, [])
+    with pytest.raises(ValueError, match="--digitized-dir"):
+        generation.digitized_catalog(chunks)
+
+
+def test_plot_links_must_match_the_loaded_data(tmp_path):
+    passages = [{"chunk_id": "t1"}, {"chunk_id": "p1", "plot_link": {"digitized_data_sha256": "abc"}}]
+    generation.check_plot_links(passages, tmp_path, "abc")
+    with pytest.raises(ValueError, match="p1 links digitized data"):
+        generation.check_plot_links(passages, tmp_path, "other")
+
+
+def _chat(chunk_dir, tmp_path, questions, **kwargs):
+    replies = iter(questions)
+
+    def ask(prompt):
+        try:
+            return next(replies)
+        except StopIteration:
+            raise EOFError from None
+
+    return chat.run_chat(dataset_dir=chunk_dir, retriever="tfidf", embedding_model="all-MiniLM-L6-v2",
+                         device="cpu", top_k=2, source_policy="explicit_arxiv", model="m", prompt="grounded",
+                         num_predict=64, num_ctx=32768, timeout_seconds=5, base_url="http://x",
+                         session_dir=tmp_path / "session", ask=ask, **kwargs)
+
+
+@pytest.fixture
+def chunk_dir(parsed_dir, tmp_path):
+    chunking.run_chunking(parsed_dir=parsed_dir, output_dir=tmp_path / "chunks", chunker_name="sentence",
+                          chunker=chunking.make_sentence_chunker(target_words=100, overlap_words=0),
+                          exclude_backmatter=True, params={})
+    return tmp_path / "chunks"
+
+
+def test_chat_answers_each_question_and_saves_the_session(chunk_dir, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(chat, "check_model", lambda model, base_url: None)
+    monkeypatch.setattr(generation, "ollama_generate", lambda prompt, **kwargs: (json.dumps(
+        {"answer_status": "answered", "answer": "A GAN [C1].", "citations": ["C1"]}), {"done_reason": "stop"}))
+    summary = _chat(chunk_dir, tmp_path, ["Which network simulates calorimeter showers?", "", "/exit", "ignored"])
+    turns = read_jsonl(tmp_path / "session" / "turns.jsonl")
+    assert summary["turns"] == len(turns) == 1 and "solver" not in turns[0]["answer"]
+    assert read_manifest(tmp_path / "session", "chat")["params"]["solver"] is False
+    out = capsys.readouterr().out
+    assert "Answer: A GAN [C1]." in out and "Status: answered; citations: valid" in out
+
+
+def test_chat_solver_prints_the_plan_and_cites_the_computed_passage(chunk_dir, tmp_path, monkeypatch, capsys):
+    context, catalog = _solver_context()
+    monkeypatch.setattr(chat, "check_model", lambda model, base_url: None)
+    monkeypatch.setattr(chat, "digitized_catalog", lambda directory: (catalog, tmp_path / "plots", "h"))
+    monkeypatch.setattr(chat, "retrieve", lambda *args, **kwargs: (
+        [{**p, "score": 1.0} for p in context["passages"]], context["source_constraint"]))
+    plan = {"steps": [{"id": "b", "op": "reduce", "args": {"series": "p::a1/blue", "how": "max"}},
+                      {"id": "r", "op": "reduce", "args": {"series": "p::a1/red", "how": "max"}},
+                      {"id": "q", "op": "combine", "args": {"left": "$b", "right": "$r", "op": "div"}}],
+            "result": ["$q"]}
+    _fake_backend(monkeypatch, json.dumps(plan))
+    _chat(chunk_dir, tmp_path, [context["question"]], solver=True, think=False)
+    turn = read_jsonl(tmp_path / "session" / "turns.jsonl")[0]
+    assert turn["answer"]["solver"]["status"] == "computed"
+    out = capsys.readouterr().out
+    assert "Solver: computed after 1 plan(s)" in out and '"op": "combine"' in out
+    assert "[C3] Numbers computed exactly" in out
+    assert "Sources: [C2] 1.1 / Figure 1, single image; [C3] 1.1 / Computed from the extracted plot data" in out
+
+
+def test_chat_solver_skips_a_turn_whose_plots_are_not_in_the_loaded_data(chunk_dir, tmp_path, monkeypatch,
+                                                                       capsys):
+    context, catalog = _solver_context()
+    monkeypatch.setattr(chat, "check_model", lambda model, base_url: None)
+    monkeypatch.setattr(chat, "digitized_catalog", lambda directory: (catalog, tmp_path / "plots", "other"))
+    monkeypatch.setattr(chat, "retrieve", lambda *args, **kwargs: (
+        [{**p, "score": 1.0} for p in context["passages"]], context["source_constraint"]))
+    prompts = _fake_backend(monkeypatch, "{}")
+    _chat(chunk_dir, tmp_path, [context["question"]], solver=True)
+    assert "Turn skipped: plot links digitized data" in capsys.readouterr().out and not prompts
+
+
+def test_chat_solver_needs_chunks_with_plots(chunk_dir, tmp_path):
+    with pytest.raises(ValueError, match="--solver needs chunks built with --digitized-dir"):
+        _chat(chunk_dir, tmp_path, [], solver=True)
 
 
 def test_solver_returns_the_error_to_the_planner_and_retries(monkeypatch):
