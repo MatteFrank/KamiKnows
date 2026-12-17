@@ -164,12 +164,17 @@ Downloads metadata and the LaTeX source (e-print) of each paper, inlines
 `[REF]`, equations become `[EQUATION_nnn]` placeholders linked to
 `equations.json`. PDF-only papers are recorded as `failed`.
 
-The text before the first section (the abstract, or the whole body of a
-letter) becomes a `Front matter` section, and the bibliography starts a
+The text before the first section becomes a `Front matter` section (title
+block and abstract, up to `\maketitle` or the end of the abstract, whichever
+comes later) followed by a `Main text` section when body text precedes the
+first heading, as in letters whose only headings are the acknowledgements and
+the author lists. The bibliography starts a
 `References` section, which `--exclude-backmatter` drops together with the
 author lists of the ATLAS and CMS collaborations. Headings keep nested braces
 (`\label`, `\texorpdfstring`), expand the author's macros without arguments
-(`\section{\cf}` with `\newcommand\cf{CaloFlow}`) and drop footnotes. The
+(`\section{\cf}` with `\newcommand\cf{CaloFlow}`) and drop footnotes. A macro
+of one argument whose body is only a sectioning command
+(`\def\head#1{\section{#1}}`) starts a section like the command itself. The
 main file is the standalone document (`\documentclass`, not commented out)
 that is largest with its `\input` files inlined. Requests to arXiv are spaced
 by 3 s, as arXiv asks, and a rate-limit answer (429, 503) is retried.
@@ -181,6 +186,19 @@ so `$125.09 \pm 0.24$` and `$H\to\gamma\gamma$` read "125.09 ± 0.24" and
 stay readable (`a/b`, `√x`), sub- and superscripts keep their grouping
 (`10^(-4)`), and the author's macros without arguments are expanded in the
 text as in the headings. Any other command is dropped and its arguments kept.
+
+Macros come also from the class and packages the document loads from its own
+source tree (`\documentclass`, `\usepackage`, `\RequirePackage`, followed into
+each loaded file): collaboration papers take their units and particle names
+from them (`cms-tdr.cls` loads `ptdr-definitions.sty` with `\GeV`, `\fbinv`;
+ATLAS papers load `atlasphysics.sty` and `atlasunit.sty`), and `paper.json`
+lists them in `local_packages`. The document's own definitions win; package
+macros that do layout (`\@`-commands, conditionals) or redefine a TeX symbol
+are left out. Spacing commands inside unit macros (`\hspace`, `\kern`,
+`\xspace`) are removed, so `125\GeV` and `17.3\fbinv` read "125 GeV" and
+"17.3 fb^(-1)". Macro definitions, version-control stamps (`\RCS`),
+`\hypersetup` and `\hyphenation` inside the document body are dropped from
+the text.
 
 ```bash
 python scripts/parse.py \
@@ -564,7 +582,7 @@ compute_<evalset>_<plans>[_<variant>]
 | evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `fastcalo23` = `fastcalo23_paired.jsonl`, `higgs` = `higgs_papers.jsonl` |
 | plans | where the executed plans come from: `expected` = the `expected_plan` annotations |
 | classifier | `vision` (Gemma) or `text` |
-| variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default), `thinkon`/`thinkoff` = `--think on`/`off`, `mixedplots` = calibration (and runs built on it) where a plot classified `mixed` with role `plot` is calibrated as a plot instead of a class conflict, `axistitles` = calibration and digitization that read axis titles from the PDF, skip assets whose non-plot class the PDF confirms, and treat a zero LaTeX trim as no crop, `symbols` = a parse run (and the runs built on it) whose text keeps TeX symbols as Unicode, with plot cards that note axes their titles do not tell apart and a planner that reads the text passages, `parserfix` = a parse run (and the runs built on it) with front matter, a `References` section at the bibliography, headings with nested braces, macros and footnotes, and comment-only lines dropped inside display equations, `timing` = an existing configuration run again only to measure time and resources (`gpu.csv` for GPU jobs, `/usr/bin/time -v` in the SLURM log for CPU jobs) |
+| variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default), `thinkon`/`thinkoff` = `--think on`/`off`, `mixedplots` = calibration (and runs built on it) where a plot classified `mixed` with role `plot` is calibrated as a plot instead of a class conflict, `axistitles` = calibration and digitization that read axis titles from the PDF, skip assets whose non-plot class the PDF confirms, and treat a zero LaTeX trim as no crop, `symbols` = a parse run (and the runs built on it) whose text keeps TeX symbols as Unicode, with plot cards that note axes their titles do not tell apart and a planner that reads the text passages, `parserfix` = a parse run (and the runs built on it) with front matter, a `References` section at the bibliography, headings with nested braces, macros and footnotes, and comment-only lines dropped inside display equations, `localmacros` = a parse run (and the runs built on it) that expands the macros of the class and packages in the paper's own source (units, particle names), drops macro definitions and header noise from the body, reads section macros, and splits a letter's front matter from its main text, `timing` = an existing configuration run again only to measure time and resources (`gpu.csv` for GPU jobs, `/usr/bin/time -v` in the SLURM log for CPU jobs) |
 
 Retries append `_retry<N>`.
 

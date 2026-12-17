@@ -74,6 +74,68 @@ def test_clean_latex_text_expands_the_authors_macros():
     assert parsing.clean_latex_text(r"\cf\ and the \Hgg{} channel", macros) == "CaloFlow and the H→γγ channel"
 
 
+def test_local_class_and_packages_give_unit_macros(tmp_path):
+    (tmp_path / "cms-tdr.cls").write_text(
+        "\\usepackage{ptdr-definitions}\n\\def\\@maketitle{x}\n"
+        "\\renewcommand{\\maketitle}{\\@maketitle\\thispagestyle{empty}}\n\\newcommand{\\cf}{Package}\n")
+    (tmp_path / "ptdr-definitions.sty").write_text(
+        "\\newcommand{\\GeV}{\\ensuremath{\\,\\text{Ge\\hspace{-.08em}V}}\\xspace}\n"
+        "\\newcommand{\\TeV}{\\ensuremath{\\,\\text{Te\\hspace{-.08em}V}}\\xspace}\n"
+        "\\newcommand{\\fbinv} {\\mbox{\\ensuremath{\\,\\text{fb}^\\text{$-$1}}}\\xspace}\n"
+        "\\def\\eta{\\ensuremath{\\etaa}}\n")
+    (tmp_path / "unused.sty").write_text("\\newcommand{\\GeV}{WRONG}\n")
+    flat = ("\\documentclass[cmspaper]{cms-tdr}\n\\newcommand{\\cf}{Document}\n\\begin{document}\\maketitle"
+            "\\section{Results} A mass near 125\\GeV. An integrated luminosity of 17.3\\fbinv, "
+            "collected at 8\\TeV with \\cf, $|\\eta|<2.5$.\\end{document}")
+    package_tex, packages = parsing.local_packages(flat, tmp_path)
+    sections, _, _ = parsing.parse_latex(flat, package_tex)
+    assert packages == ["cms-tdr", "ptdr-definitions"]
+    assert [(s["heading"], s["text"]) for s in sections] == [(
+        "Results", "A mass near 125 GeV. An integrated luminosity of 17.3 fb^(-1), "
+                   "collected at 8 TeV with Document, |η|<2.5.")]
+
+
+def test_local_packages_named_with_a_path_prefix(tmp_path):
+    (tmp_path / "latex").mkdir()
+    (tmp_path / "latex" / "atlasdoc.cls").write_text("\\RequirePackage{\\APHY@atlasdir atlasunit}\n")
+    (tmp_path / "atlasunit.sty").write_text(
+        "\\newcommand*{\\electronvolt}{\\text{e\\kern-0.1em V}}\n"
+        "\\newcommand*{\\GeV}{\\ensuremath{\\text{G\\electronvolt}}}\n")
+    package_tex, packages = parsing.local_packages("\\documentclass[PAPER]{\\ATLASLATEXPATH atlasdoc}", tmp_path)
+    assert packages == ["atlasdoc", "atlasunit"]
+    assert parsing.clean_latex_text("125~\\GeV", parsing.package_macros(package_tex)) == "125 GeV"
+
+
+def test_unit_macros_read_as_plain_units():
+    macros = parsing.simple_macros(
+        "\\def\\GeV{\\ifmmode {\\mathrm{\\ Ge\\kern -0.1em V}}\\else \\textrm{Ge\\kern -0.1em V}\\fi}"
+        "\\let\\gev=\\GeV")
+    text = r"125~\GeV, $p_\mathrm{T} > 20$~\gev\ cut, 13\,\giga\electronvolt, \upgamma"
+    assert parsing.clean_latex_text(text, macros) == "125 GeV, p_T > 20 GeV cut, 13 GeV, γ"
+
+
+def test_definitions_and_header_noise_in_the_body_are_dropped():
+    tex = ("\\begin{document}\\RCS$Revision: 164557 $\n\\RCS$HeadURL: svn+ssh://svn.cern.ch/x.tex $\n"
+           "\\hyphenation{had-ron-i-za-tion}\n\\newcommand{\\ifb}{\\ensuremath{\\mathrm{fb^{-1}}}}\n"
+           "\\newcommand{\\be}{\\begin{equation}}\n\\newcommand{\\ee}{\\end{equation}}\n"
+           "\\newcommand{\\ck}[1]{CK: #1}\n\\abstract{We use 5\\ifb.}\n"
+           "\\hypersetup{pdfauthor={CMS Collaboration},pdftitle={A title}}\n\\maketitle\n"
+           "Body text.\\section*{Acknowledgments} Thanks.\\end{document}")
+    sections, equations, _ = parsing.parse_latex(tex)
+    assert [(s["section_id"], s["heading"], s["text"]) for s in sections] == [
+        ("sec_001", "Front matter", "We use 5 fb^(-1)."), ("sec_002", "Main text", "Body text."),
+        ("sec_003", "Acknowledgments", "Thanks.")]
+    assert equations == []
+
+
+def test_macros_that_only_start_a_section_are_headings():
+    tex = ("\\def\\textbfx#1{\\section{#1}}\\newcommand{\\sub}[1]{\\subsection*{#1}}\\begin{document}"
+           "\\begin{abstract}A.\\end{abstract}\\maketitle\\textbfx{Introduction} B.\\sub{Setup} C.\\end{document}")
+    sections = parsing.extract_sections(tex)
+    assert [(s["heading"], s["level"], s["text"]) for s in sections] == [
+        ("Front matter", 1, "A."), ("Introduction", 1, "B."), ("Setup", 2, "C.")]
+
+
 def test_text_before_first_section_is_front_matter():
     tex = r"\begin{document}We observe a new boson. \section*{Acknowledgments} Thanks.\end{document}"
     sections = parsing.extract_sections(tex)
