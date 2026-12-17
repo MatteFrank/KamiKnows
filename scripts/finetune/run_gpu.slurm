@@ -2,7 +2,7 @@
 # Run one KamiKnows command on a GPU node (no Ollama: models loaded by the command).
 #
 # Usage (from the repository root, with the environment that has the command's libraries):
-#   PYTHON=python sbatch --job-name=KK-ppl scripts/run_gpu.slurm scripts/perplexity.py ... --output-dir outputs/<run>
+#   PYTHON=python sbatch --job-name=KK-ppl scripts/finetune/run_gpu.slurm scripts/finetune/perplexity.py ... --output-dir outputs/<run>
 #
 #SBATCH --job-name=KK
 #SBATCH --account=kamiknows
@@ -21,7 +21,7 @@ PYTHON="${PYTHON:-python}"
 LOG_DIR="${KK_LOG_DIR:-outputs/_slurm_logs}"
 GPU_LOG="$LOG_DIR/gpu-${SLURM_JOB_ID:-local}.csv"
 COMMAND_LOG="$LOG_DIR/${SLURM_JOB_NAME:-KK}-${SLURM_JOB_ID:-local}.log"
-[ $# -gt 0 ] || { echo "usage: sbatch scripts/run_gpu.slurm <script.py> [args...]" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "usage: sbatch scripts/finetune/run_gpu.slurm <script.py> [args...]" >&2; exit 2; }
 
 OUTPUT_DIR=""
 previous=""

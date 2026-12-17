@@ -1,7 +1,7 @@
 """Perplexity of a Hugging Face causal language model on the papers of parse runs.
 
 Example (one GPU):
-    sbatch --job-name=KK-ppl scripts/run_gpu.slurm scripts/perplexity.py \\
+    sbatch --job-name=KK-ppl scripts/finetune/run_gpu.slurm scripts/finetune/perplexity.py \\
         --parsed-dir outputs/parsed_higgs30 outputs/parsed_fastcalo23 \\
         --model <path of the model> \\
         --output-dir outputs/perplexity_higgs30_fastcalo23_qwen3-4b-base
@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from kamiknows.finetune.perplexity import run_perplexity
 
 

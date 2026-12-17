@@ -74,8 +74,10 @@ scripts/              one command per step (thin wrappers around kamiknows/)
   compute.py          runs the hand-written plans of a questions file on extracted data
   index_outputs.py    writes outputs/INDEX.md, the local list of runs
   run_ollama.slurm    runs any command on a GPU node with its own Ollama server
-  perplexity.py       perplexity of a Hugging Face model on parsed papers
-  run_gpu.slurm       runs any command on a GPU node without Ollama
+  finetune/           fine-tuning commands, kept apart from the pipeline steps:
+    perplexity.py     perplexity of a Hugging Face model on parsed papers
+    select_papers.py  random arXiv paper list by primary category and date (held-out sets)
+    run_gpu.slurm     runs any command on a GPU node without Ollama
 tests/                offline tests (no network, no Ollama, no models)
 data/input/           arXiv id lists (corpora)
 data/questions/       questions files: questions + expected answers, one file per evaluation set
@@ -575,6 +577,7 @@ calibrations_<corpus>_<variant>
 plots_<corpus>_<variant>
 compute_<evalset>_<plans>[_<variant>]
 perplexity_<corpus>[_<corpus>...]_<model>[_<variant>]
+selection_<id list name>
 ```
 
 | Field | Values |
@@ -832,25 +835,42 @@ Work towards a model adapted to the scientific literature (continued
 pretraining on papers, then instruction tuning). Retrieval and cited answers
 stay as in the pipeline; fine-tuning only changes the model.
 
-**Perplexity.** `scripts/perplexity.py` scores the papers of one or more parse
+**Perplexity.** `scripts/finetune/perplexity.py` scores the papers of one or more parse
 runs with a Hugging Face causal model: title, abstract and body sections,
 without back matter (and without front matter when the paper has body
 sections), in windows of `--max-length` tokens that advance by `--stride`
 (every token is predicted once). It reports
 perplexity per paper, per corpus and overall, plus bits per byte, which does
 not depend on the tokenizer. Models load from local files; run it on a GPU
-with `scripts/run_gpu.slurm` and an environment that has `torch` and
+with `scripts/finetune/run_gpu.slurm` and an environment that has `torch` and
 `transformers`:
 
 ```bash
-PYTHON=<python of the environment> sbatch --job-name=KK-ppl scripts/run_gpu.slurm \
-    scripts/perplexity.py --parsed-dir outputs/parsed_higgs30 outputs/parsed_fastcalo23 \
+PYTHON=<python of the environment> sbatch --job-name=KK-ppl scripts/finetune/run_gpu.slurm \
+    scripts/finetune/perplexity.py --parsed-dir outputs/parsed_higgs30 outputs/parsed_fastcalo23 \
     --model <model directory> --output-dir outputs/perplexity_higgs30_fastcalo23_qwen3-4b-base
 ```
 
 Papers published before a model's training cutoff were probably in its
 training data: their perplexity measures familiarity with text the model has
 seen. A held-out evaluation needs papers published after the cutoff.
+
+**Held-out papers.** `scripts/finetune/select_papers.py` draws a random list of papers
+from the arXiv API: for each `--group <category>=<count>`, papers whose
+*primary* category is that one, submitted between `--date-from` and
+`--date-to`, with a fixed `--seed`. Proceedings (from the arXiv comment or
+journal reference), papers shorter than `--min-pages` when the comment gives a
+page count, and the papers of the `--exclude` id lists are never drawn. It
+writes the id list (`--ids-file`, for `parse.py`) and a run directory with
+every candidate and the reason it was or was not eligible. Papers of a
+held-out list are never used for training.
+
+```bash
+python scripts/finetune/select_papers.py --group hep-ex=90 --group hep-ph=90 --group physics.ins-det=45 \
+    --date-from 20260101 --date-to 20261217 --seed 2026 \
+    --exclude data/input/arxiv_ids_higgs30.txt data/input/arxiv_ids_fastcalo23.txt \
+    --ids-file data/input/arxiv_ids_heldout2026.txt --output-dir outputs/selection_heldout2026
+```
 
 ## Rebuild the slides
 
