@@ -6,8 +6,10 @@ conventions. This file lists the rules to follow when working in the repo.
 ## Scope
 
 - KamiKnows is a retrieval + grounded generation pipeline over a fixed,
-  small corpus. No training or fine-tuning, and no growth of the corpus
-  beyond the id lists in `data/input/`, unless the task explicitly asks.
+  small corpus. Training and fine-tuning live only in `kamiknows/finetune/`
+  and never change the pipeline steps. No growth of the RAG corpus beyond
+  the id lists in `data/input/` unless the task explicitly asks; papers
+  used for training or held-out evaluation are separate lists.
 - Never invent citations, arXiv ids, chunk ids or sources. Citations are the
   passage labels (C1, C2, ...) produced by retrieval; the model may only
   choose among them.

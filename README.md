@@ -48,7 +48,8 @@ solver: the operations, the plans, the computed passage and the answers.
 16. [Models and licenses](#models-and-licenses)
 17. [Plot extraction](#plot-extraction)
 18. [Compute](#compute)
-19. [Rebuild the slides](#rebuild-the-slides)
+19. [Fine-tuning](#fine-tuning)
+20. [Rebuild the slides](#rebuild-the-slides)
 
 ## Repository layout
 
@@ -64,6 +65,7 @@ kamiknows/            library, one module per step
   common.py           JSON I/O and run manifests (shared by all steps)
   plot_extractor/     plot extraction: inventory, classification, calibration, digitization
   compute/            deterministic numeric operations on extracted data, plan executor
+  finetune/           language-model evaluation for fine-tuning (perplexity on parsed papers)
 scripts/              one command per step (thin wrappers around kamiknows/)
   parse.py  chunk.py  retrieve.py  generate.py  review.py
   chat.py             interactive terminal chat
@@ -71,6 +73,8 @@ scripts/              one command per step (thin wrappers around kamiknows/)
   compute.py          runs the hand-written plans of a questions file on extracted data
   index_outputs.py    writes outputs/INDEX.md, the local list of runs
   run_ollama.slurm    runs any command on a GPU node with its own Ollama server
+  perplexity.py       perplexity of a Hugging Face model on parsed papers
+  run_gpu.slurm       runs any command on a GPU node without Ollama
 tests/                offline tests (no network, no Ollama, no models)
 data/input/           arXiv id lists (corpora)
 data/questions/       questions files: questions + expected answers, one file per evaluation set
@@ -551,6 +555,7 @@ figures_<corpus>_classified_<classifier>[_<variant>]
 calibrations_<corpus>_<variant>
 plots_<corpus>_<variant>
 compute_<evalset>_<plans>[_<variant>]
+perplexity_<corpus>[_<corpus>...]_<model>[_<variant>]
 ```
 
 | Field | Values |
@@ -559,7 +564,7 @@ compute_<evalset>_<plans>[_<variant>]
 | chunker | `word`, `sentence`, `semantic`; suffixes: `nobm` = `--exclude-backmatter`, `fd100` = `--cut-policy first_drop --min-words 100`, `plotcards` = `--digitized-dir` |
 | retriever | `tfidf`, `dense` (add the model if not MiniLM, e.g. `dense-e5`) |
 | sources | `explicit` = `--source-policy explicit_arxiv`, `allsrc` = `none` |
-| model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `velvet14b` (= `Almawave/Velvet:14b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
+| model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `velvet14b` (= `Almawave/Velvet:14b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), `qwen3-4b-base` (= Hugging Face `Qwen/Qwen3-4B-Base`, local weights), ... |
 | evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `fastcalo23` = `fastcalo23_paired.jsonl`, `higgs` = `higgs_papers.jsonl` |
 | plans | where the executed plans come from: `expected` = the `expected_plan` annotations |
 | classifier | `vision` (Gemma) or `text` |
@@ -673,6 +678,7 @@ fake Ollama cover every step from parsing to the review summary.
 | `gemma3:4b` (Google) | figure classification | Gemma Terms of Use: the Prohibited Use Policy must be passed on to every downstream user |
 | `gemma4:31b` (Google) | figure classification | Apache 2.0 |
 | `Almawave/Velvet:14b` (Almawave) | answer generation, solver | Apache 2.0 |
+| `Qwen/Qwen3-4B-Base` (Qwen) | perplexity baseline, base for fine-tuning | Apache 2.0 |
 | `sentence-transformers/all-MiniLM-L6-v2` | semantic chunking, dense retrieval | Apache 2.0 |
 | `intfloat/e5-small-v2` (optional) | dense retrieval | MIT |
 
@@ -794,6 +800,32 @@ reason) or `invalid_plan` (a malformed plan).
 
 - [Slides](docs/compute/KamiKnows_compute.pdf): the solver from the question to
   the cited answer, with the operations and real plans.
+
+## Fine-tuning
+
+Work towards a model adapted to the scientific literature (continued
+pretraining on papers, then instruction tuning). Retrieval and cited answers
+stay as in the pipeline; fine-tuning only changes the model.
+
+**Perplexity.** `scripts/perplexity.py` scores the papers of one or more parse
+runs with a Hugging Face causal model: title, abstract and body sections,
+without back matter (and without front matter when the paper has body
+sections), in windows of `--max-length` tokens that advance by `--stride`
+(every token is predicted once). It reports
+perplexity per paper, per corpus and overall, plus bits per byte, which does
+not depend on the tokenizer. Models load from local files; run it on a GPU
+with `scripts/run_gpu.slurm` and an environment that has `torch` and
+`transformers`:
+
+```bash
+PYTHON=<python of the environment> sbatch --job-name=KK-ppl scripts/run_gpu.slurm \
+    scripts/perplexity.py --parsed-dir outputs/parsed_higgs30 outputs/parsed_fastcalo23 \
+    --model <model directory> --output-dir outputs/perplexity_higgs30_fastcalo23_qwen3-4b-base
+```
+
+Papers published before a model's training cutoff were probably in its
+training data: their perplexity measures familiarity with text the model has
+seen. A held-out evaluation needs papers published after the cutoff.
 
 ## Rebuild the slides
 

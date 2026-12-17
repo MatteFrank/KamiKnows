@@ -29,6 +29,8 @@ STEPS = {
     "review": ("Manual reviews", [], ["rows", "runs"]),
     "chat": ("Chat sessions", ["retriever", "model"], ["turns"]),
     "compute": ("Compute runs", ["plans", "rel_tol"], ["with_plan", "status_counts", "matched"]),
+    "perplexity": ("Perplexity runs", ["model", "max_length", "stride"],
+                   ["papers", "scored_tokens", "perplexity", "bits_per_byte"]),
 }
 
 
