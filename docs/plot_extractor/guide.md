@@ -115,8 +115,14 @@ coordinates to physical values. It is fully automatic; `--figure-ids` and
 2. **Frames and ticks.** Plot frames are detected from vector rectangles; tick
    marks along each frame edge are matched to the nearest numeric text labels.
 3. **Scale fit.** Tick positions and values are fitted with a linear and a
-   log10 model; a fit is accepted only with at least three consistent labels
-   (two labels plus minor-tick evidence for log axes). Multipliers such as
+   log10 model; a fit is accepted only with at least three consistent labels.
+   With two labels the labels decide: two powers of ten give a log axis; no
+   power of ten, or a value <= 0, gives a linear axis if the ticks between
+   them are evenly spaced; one power of ten needs log-spaced minor ticks. When
+   no tick is found, a second attempt accepts zero-length ticks and longer ones
+   (`tick_detection: relaxed`). An unreadable glyph (U+FFFD, U+FFFF) before a
+   number is read as a minus only if the axis then grows in the usual
+   direction. Multipliers such as
    `×10³` and units in brackets are recorded separately, and so is the axis
    title: the PDF text beside the axis that is neither a tick label nor a
    multiplier (e.g. `Jet p T [GeV]`). The title follows the data into each
@@ -179,6 +185,11 @@ backend never switches silently. `digitized_data.jsonl` holds one record per
 asset with its series, units, axis scales, calibration, source hash and quality
 flags. Failed or skipped assets stay as explicit records with a reason.
 
+A multi-panel asset is digitized panel by panel, each with its own axes;
+series are named `panel_<n>_...`. Panels that cannot be read are listed in
+`panels_skipped` with the reason, and the record is flagged
+`multipanel_some_panels_not_digitized`.
+
 ### Which vector paths are data
 
 Calibration also chooses, among the vector paths of the figure, the ones that
@@ -216,6 +227,12 @@ width. Otherwise an unfilled, connected path lying inside the frame is a
   the outline is kept. Two paths of the same colour with different steps stay
   two series: in the CaloGAN figures the filled histogram is Geant4 and the
   outline of the same colour is the GAN.
+- **Curves in pieces.** Old PostScript draws one curve as many one- or
+  two-segment paths. Pieces of the same colour and width that meet end to end
+  are joined; a junction of three or more stops the join. A curve drawn thick
+  as parallel thin copies is kept once. A curve and its legend sample in one
+  path are separated (`subpath`). Points within 0.5 pt of the frame count as
+  inside it.
 
 When the tick labels of a vector PDF are drawn as outlines rather than text,
 the axes come from OCR, but the curves are still selected from the vector
