@@ -71,6 +71,8 @@ scripts/              one command per step (thin wrappers around kamiknows/)
   extract_plots.py    plot extraction modes (inventory, classify, calibrate, digitize, ...)
   compute.py          runs the hand-written plans of a questions file on extracted data
   index_outputs.py    writes outputs/INDEX.md, the local list of runs
+  convert_questions.py  questions CSV + answer key CSV (Higgs / FastCalo format) -> questions JSONL
+  validate.py         automatic (no-LLM) scores of generation runs against the answer key
   run_ollama.slurm    runs any command on a GPU node with its own Ollama server
 tests/                offline tests (no network, no Ollama, no models)
 data/input/           arXiv id lists (corpora)
@@ -418,6 +420,29 @@ python scripts/review.py summarize --csv outputs/review_qwen4b_paired/review.csv
 ```
 
 prints the label counts per run and any value outside the allowed labels.
+
+For the Higgs and `fastcalo18` questions, `scripts/validate.py` gives the
+automatic scores named in their answer key, without an LLM judge:
+
+```bash
+python scripts/validate.py --questions data/questions/fastcalo18_simulation.jsonl \
+  --parsed-dir outputs/parsed_fastcalo23 --out-dir outputs/validate_fastcalo18 \
+  outputs/qa_semantic_fd100_nobm_dense_explicit_qwen38-27b_fastcalo18_top5_thinkoff
+```
+
+| Score | Questions | Meaning |
+|---|---|---|
+| `accuracy` | multiple choice | letter in the answer = gold option |
+| `answerability_accuracy` | information absent | the model says the paper does not contain it |
+| `normalized_em` | short answer | answer = gold after removing case, punctuation and articles |
+| `token_f1` | short, open | word overlap with the gold answer |
+| `rougeL` | open | longest common word sequence with the gold answer |
+| `keypoint_coverage` | short, open | share of key points whose content words (at least 60%) appear in the answer: a word check, not meaning |
+| `evidence_section_f1` | all answerable | sections of the cited chunks (or the sections containing them, same paper) vs the gold sections |
+
+An abstention on an answerable question scores 0. It prints a table per run
+(by question type and by explicit / implicit) and with `--out-dir` writes
+`per_question.tsv` and `summary.json` for each run.
 
 ## Interactive chat
 
