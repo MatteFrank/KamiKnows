@@ -579,7 +579,7 @@ compute_<evalset>_<plans>[_<variant>]
 | retriever | `tfidf`, `dense` (add the model if not MiniLM, e.g. `dense-e5`) |
 | sources | `explicit` = `--source-policy explicit_arxiv`, `allsrc` = `none` |
 | model | `qwen06b`, `qwen4b`, `mistral7b`, `qwen38-27b` (= `qwen3.8:27b`), `qwen4-35b` (= `qwen4:35b-a3b-bf16`, 2 GPUs), `velvet14b` (= `Almawave/Velvet:14b`), `gemma4b` (= `gemma3:4b`), `gemma4-31b` (= `gemma4:31b`), `mistralmedium128b` (= `mistral-medium-3.5:128b`, 2 GPUs), ... |
-| evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `fastcalo23` = `fastcalo23_paired.jsonl`, `higgs` = `higgs_papers.jsonl` |
+| evalset | short tag of the questions file: `paired` = `fastcalo_paired.jsonl`, `plots` = `fastcalo_plots.jsonl`, `plotvalues` = `fastcalo_plots_values.jsonl`, `plotplans` = `fastcalo_plots_values_plans.jsonl`, `fastcalo23` = `fastcalo23_paired.jsonl`, `fastcalo18` = `fastcalo18_simulation.jsonl`, `higgs` = `higgs_papers.jsonl` |
 | plans | where the executed plans come from: `expected` = the `expected_plan` annotations |
 | classifier | `vision` (Gemma) or `text` |
 | variant | the one thing that differs from the baseline, e.g. `synthesis`, `np512`; `full_auto` = automatic calibration or digitization of every image of the corpus (no figure filter), `fullauto` = chunks or runs built on that digitization, `steppaths` = automatic calibration and digitization (and the runs built on them) that select step histograms drawn in pieces or filled, `colournames` = chunks whose series names come from the hue and the drawing (curve, filled area), `onefig` = `--max-plots-per-figure 1` (named so while it was not yet the default), `thinkon`/`thinkoff` = `--think on`/`off`, `mixedplots` = calibration (and runs built on it) where a plot classified `mixed` with role `plot` is calibrated as a plot instead of a class conflict, `axistitles` = calibration and digitization that read axis titles from the PDF, skip assets whose non-plot class the PDF confirms, and treat a zero LaTeX trim as no crop, `symbols` = a parse run (and the runs built on it) whose text keeps TeX symbols as Unicode, with plot cards that note axes their titles do not tell apart and a planner that reads the text passages, `parserfix` = a parse run (and the runs built on it) with front matter, a `References` section at the bibliography, headings with nested braces, macros and footnotes, and comment-only lines dropped inside display equations, `localmacros` = a parse run (and the runs built on it) that expands the macros of the class and packages in the paper's own source (units, particle names), drops macro definitions and header noise from the body, reads section macros, and splits a letter's front matter from its main text, `timing` = an existing configuration run again only to measure time and resources (`gpu.csv` for GPU jobs, `/usr/bin/time -v` in the SLURM log for CPU jobs) |
@@ -673,6 +673,13 @@ Types: 126 `method`, 63 `fact_lookup`, 6 `comparison`, 4 `no_answer`,
 30 papers of `data/input/arxiv_ids_higgs30.txt`: 90 `multiple_choice`,
 90 `open_ended` and 150 `short_answer`; 270 are answerable and 60 short-answer
 questions should be refused.
+
+`data/questions/fastcalo18_simulation.jsonl` (run tag `fastcalo18`) has 179
+questions on 18 of the FastCalo papers, in the same format as the Higgs set:
+59 `multiple_choice`, 60 `short_answer`, 60 `open_ended`; 162 name their
+arXiv id and 17 do not (`source_variant`). All are answerable. The text is
+the same as in `fastcalo23_paired.jsonl`; the `pair_*` questions and
+`p001e`/`p001i` are left out.
 
 The reference answers are drafts, not yet validated by an expert. Current
 results on the plot questions are in [Plot QA results](docs/plot_extractor/qa_results.md).
